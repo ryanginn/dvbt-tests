@@ -277,3 +277,15 @@ source = "slides/slide3.jpg"
 # kind = "radio"
 # source = "https://stream.example.com/radio.mp3"
 # slides = "C:/Users/me/Pictures/radio-slides"
+
+# A second multiplex on the next channel (UHF 26 here), sent by the same HackRF at the
+# same time. Uncomment to try it: it has its own channels; numbers must differ from above.
+# [second]
+# frequency_mhz = 514.0      # first multiplex + 8 MHz (or - 8 MHz for the channel below)
+# transport_stream_id = 2
+#
+# [[second.service]]
+# name = "Second Mux TV"
+# lcn = 10
+# kind = "tv"
+# source = "test"

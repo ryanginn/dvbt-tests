@@ -1,6 +1,7 @@
 //! Runs mux + modulator + output on a background thread. Shared by the CLI and the GUI.
 
 use crate::dvbt::modulator::{to_cs8, Interp2, Modulator};
+use std::sync::mpsc::{Receiver, SyncSender};
 use crate::dvbt::params::Params;
 use crate::hackrf::{HackRf, TxConfig};
 use crate::logln;
@@ -138,17 +139,28 @@ pub fn open_out(path: &str) -> Result<Box<dyn Write + Send>> {
 }
 
 pub struct Rf {
+    /// HackRF frequency (for two multiplexes: the middle between them)
     pub freq_hz: u64,
     pub tx_gain_db: u32,
     pub amp: bool,
     pub iq_rms: f32,
     pub oversample: u32,
+    /// two multiplexes side by side: Some(true) if the first is the lower one
+    pub dual: Option<bool>,
 }
 
 impl Rf {
     pub fn from_config(cfg: &Config) -> Rf {
         let t = &cfg.transmitter;
-        Rf { freq_hz: (t.frequency_mhz * 1e6).round() as u64, tx_gain_db: t.tx_gain_db, amp: t.amp, iq_rms: t.iq_rms, oversample: t.oversample }
+        let dual = cfg.dual().ok().flatten();
+        Rf {
+            freq_hz: dual.map(|d| d.0).unwrap_or((t.frequency_mhz * 1e6).round() as u64),
+            tx_gain_db: t.tx_gain_db,
+            amp: t.amp,
+            iq_rms: t.iq_rms,
+            oversample: t.oversample,
+            dual: dual.map(|d| d.1),
+        }
     }
 }
 
@@ -158,13 +170,62 @@ enum Sink {
     Hackrf(HackRf, TxConfig, Option<std::sync::mpsc::SyncSender<Vec<u8>>>, Vec<Vec<u8>>),
 }
 
-/// Turns TS packets into IQ and delivers them to the HackRF or a file.
+/// TS packets per batch handed to a modulator thread (~16 ms at 24 Mbit/s).
+const BATCH: usize = 256;
+/// Batches in flight per modulator thread.
+const IN_FLIGHT: usize = 4;
+
+/// One multiplex's modulator (and 2x interpolator) on its own thread.
+struct ModWorker {
+    tx: SyncSender<Vec<[u8; 188]>>,
+    rx: Receiver<Vec<Complex32>>,
+}
+
+impl ModWorker {
+    fn spawn(p: &Params, interp: bool) -> ModWorker {
+        let (tx, brx) = std::sync::mpsc::sync_channel::<Vec<[u8; 188]>>(IN_FLIGHT + 1);
+        let (stx, rx) = std::sync::mpsc::sync_channel::<Vec<Complex32>>(IN_FLIGHT + 1);
+        let p = p.clone();
+        std::thread::spawn(move || {
+            let mut modu = Modulator::new(&p);
+            let mut ip = interp.then(Interp2::new);
+            let mut sym = Vec::new();
+            for batch in brx {
+                for pk in &batch {
+                    modu.push_packet(pk, &mut sym);
+                }
+                let out = match ip.as_mut() {
+                    Some(ip) => {
+                        let mut os = Vec::with_capacity(sym.len() * 2);
+                        ip.process(&sym, &mut os);
+                        sym.clear();
+                        os
+                    }
+                    None => std::mem::take(&mut sym),
+                };
+                if stx.send(out).is_err() {
+                    break;
+                }
+            }
+        });
+        ModWorker { tx, rx }
+    }
+}
+
+/// Turns TS packets into IQ and delivers them to the HackRF or a file. With two multiplexes
+/// each is modulated on its own thread at twice the rate, shifted half a channel down or up
+/// (exactly 7/32 of the sample rate for any bandwidth) and the two are added.
 pub struct Transmit {
-    modu: Modulator,
-    interp: Option<Interp2>,
+    workers: Vec<ModWorker>,
+    batches: Vec<Vec<[u8; 188]>>,
+    in_flight: usize,
+    /// samples from each worker not yet combined
+    pending: Vec<Vec<Complex32>>,
+    /// dual: first multiplex is the lower one; position of the frequency shift
+    dual: Option<bool>,
+    phase: usize,
+    shift: [Complex32; 32],
     gain: f32,
-    sym: Vec<Complex32>,
-    os: Vec<Complex32>,
     bytes: Vec<u8>,
     clipped: u64,
     samples: u64,
@@ -178,21 +239,26 @@ impl Transmit {
         if rf.oversample != 1 && rf.oversample != 2 {
             bail!("oversample must be 1 or 2");
         }
-        let sr = p.sample_rate() * rf.oversample as f64;
+        let os = if rf.dual.is_some() { 2 } else { rf.oversample };
+        let sr = p.sample_rate() * os as f64;
         let sink = match iq_out {
             Some(path) => Sink::File(open_out(&path)?, Pacer { start: Instant::now() }, pace),
             None => {
                 let h = HackRf::open(serial.as_deref())?;
-                let bb = match p.bandwidth.mhz() {
-                    8 => 8_000_000,
-                    7 => 7_000_000,
-                    _ => 6_000_000,
+                let bb = match (p.bandwidth.mhz(), rf.dual.is_some()) {
+                    (8, false) => 8_000_000,
+                    (7, false) => 7_000_000,
+                    (_, false) => 6_000_000,
+                    (8, true) => 20_000_000,
+                    (7, true) => 15_000_000,
+                    (_, true) => 14_000_000,
                 };
                 let desc = h.describe();
                 let txc = TxConfig { freq_hz: rf.freq_hz, sample_rate: sr, txvga_db: rf.tx_gain_db, amp: rf.amp, baseband_filter_hz: bb };
                 logln!(
-                    "[tx] {desc}: {:.3} MHz, {:.6} Msps, TX VGA {} dB, amp {}",
+                    "[tx] {desc}: {:.3} MHz{}, {:.6} Msps, TX VGA {} dB, amp {}",
                     rf.freq_hz as f64 / 1e6,
+                    if rf.dual.is_some() { " (between the two multiplexes)" } else { "" },
                     sr / 1e6,
                     rf.tx_gain_db,
                     if rf.amp { "ON" } else { "off" }
@@ -200,12 +266,18 @@ impl Transmit {
                 Sink::Hackrf(h, txc, None, Vec::new())
             }
         };
+        let n = if rf.dual.is_some() { 2 } else { 1 };
+        let shift = std::array::from_fn(|k| Complex32::from_polar(1.0, 2.0 * std::f32::consts::PI * 7.0 * k as f32 / 32.0));
         Ok(Transmit {
-            modu: Modulator::new(p),
-            interp: if rf.oversample == 2 { Some(Interp2::new()) } else { None },
-            gain: rf.iq_rms * std::f32::consts::SQRT_2,
-            sym: Vec::new(),
-            os: Vec::new(),
+            workers: (0..n).map(|_| ModWorker::spawn(p, os == 2)).collect(),
+            batches: vec![Vec::with_capacity(BATCH); n],
+            in_flight: 0,
+            pending: vec![Vec::new(); n],
+            dual: rf.dual,
+            phase: 0,
+            shift,
+            // two signals add up: each gets half the power so the total stays at iq_rms
+            gain: rf.iq_rms * std::f32::consts::SQRT_2 / if n == 2 { std::f32::consts::SQRT_2 } else { 1.0 },
             bytes: Vec::new(),
             clipped: 0,
             samples: 0,
@@ -215,17 +287,57 @@ impl Transmit {
         })
     }
 
+    /// One packet of the (first) multiplex.
     pub fn push(&mut self, pkt: &[u8; 188]) -> Result<()> {
-        self.modu.push_packet(pkt, &mut self.sym);
-        if self.sym.len() < 16384 {
-            return Ok(());
+        self.push_all(std::slice::from_ref(pkt))
+    }
+
+    /// One packet for each multiplex (in order).
+    pub fn push_all(&mut self, pkts: &[[u8; 188]]) -> Result<()> {
+        for (b, pk) in self.batches.iter_mut().zip(pkts) {
+            b.push(*pk);
         }
-        let samples: &[Complex32] = if let Some(ip) = self.interp.as_mut() {
-            self.os.clear();
-            ip.process(&self.sym, &mut self.os);
-            &self.os
-        } else {
-            &self.sym
+        if self.batches[0].len() >= BATCH {
+            self.dispatch()?;
+            if self.in_flight >= IN_FLIGHT {
+                self.collect()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self) -> Result<()> {
+        for (w, b) in self.workers.iter().zip(self.batches.iter_mut()) {
+            w.tx.send(std::mem::replace(b, Vec::with_capacity(BATCH))).map_err(|_| anyhow::anyhow!("modulator stopped"))?;
+        }
+        self.in_flight += 1;
+        Ok(())
+    }
+
+    /// Takes the oldest batch's samples from every modulator, combines and sends them.
+    fn collect(&mut self) -> Result<()> {
+        for (w, p) in self.workers.iter().zip(self.pending.iter_mut()) {
+            let s = w.rx.recv().map_err(|_| anyhow::anyhow!("modulator stopped"))?;
+            p.extend_from_slice(&s);
+        }
+        self.in_flight -= 1;
+        let n = self.pending.iter().map(|p| p.len()).min().unwrap_or(0);
+        let mixed: Vec<Complex32>;
+        let samples: &[Complex32] = match self.dual {
+            None => &self.pending[0][..n],
+            Some(first_lower) => {
+                let (lo, hi) = if first_lower { (&self.pending[0], &self.pending[1]) } else { (&self.pending[1], &self.pending[0]) };
+                let mut ph = self.phase;
+                mixed = (0..n)
+                    .map(|k| {
+                        let r = self.shift[ph];
+                        ph = (ph + 1) & 31;
+                        lo[k] * r.conj() + hi[k] * r
+                    })
+                    .collect();
+                self.phase = ph;
+                &mixed
+            }
         };
         self.samples += samples.len() as u64;
         if self.cf32 {
@@ -236,7 +348,13 @@ impl Transmit {
         } else {
             to_cs8(samples, self.gain, &mut self.bytes, &mut self.clipped);
         }
-        self.sym.clear();
+        for p in self.pending.iter_mut() {
+            p.drain(..n);
+        }
+        self.output()
+    }
+
+    fn output(&mut self) -> Result<()> {
         match &mut self.sink {
             Sink::File(w, pacer, pace) => {
                 w.write_all(&self.bytes)?;
@@ -292,12 +410,64 @@ impl Transmit {
             _ => 0,
         }
     }
+    /// Sends what is left (for files) and flushes.
     pub fn finish(&mut self) -> Result<()> {
-        if let Sink::File(w, _, _) = &mut self.sink {
-            w.flush()?;
+        if let Sink::File(..) = &self.sink {
+            if !self.batches[0].is_empty() {
+                self.dispatch()?;
+            }
+            while self.in_flight > 0 {
+                self.collect()?;
+            }
+            if let Sink::File(w, _, _) = &mut self.sink {
+                w.flush()?;
+            }
         }
         Ok(())
     }
+}
+
+/// "x.ts" -> "x-2.ts": the second multiplex's recording.
+fn second_path(path: &str) -> String {
+    match path.rsplit_once('.') {
+        Some((a, b)) if !b.contains(['/', '\\']) => format!("{a}-2.{b}"),
+        _ => format!("{path}-2"),
+    }
+}
+
+fn what(cfg: &Config, target: &Target) -> String {
+    match target {
+        Target::Hackrf(_) => match &cfg.second {
+            Some(m) => format!("Transmitting on {:.3} + {:.3} MHz", cfg.transmitter.frequency_mhz, m.frequency_mhz),
+            None => format!("Transmitting on {:.3} MHz", cfg.transmitter.frequency_mhz),
+        },
+        Target::IqFile(f) => format!("Writing IQ to {f}"),
+        Target::TsFile(f) => match &cfg.second {
+            Some(_) => format!("Recording multiplexes to {f} and {}", second_path(f)),
+            None => format!("Recording multiplex to {f}"),
+        },
+    }
+}
+
+/// One multiplex's encoders and remux.
+struct Muxes {
+    first: mux::Mux,
+    second: Option<mux::Mux>,
+}
+
+/// Plans both multiplexes; each lists the other in its NIT.
+#[allow(clippy::type_complexity)]
+fn plan_both(cfg: &Config, rate: f64, base: Option<&std::path::Path>, enc: mux::config::Encoders) -> Result<(Config, Vec<mux::config::Planned>, Option<(Config, Vec<mux::config::Planned>)>)> {
+    let c1 = cfg.first();
+    let p1 = mux::config::plan(&c1, rate, base, enc).map_err(|e| if cfg.second.is_some() { e.context("first multiplex") } else { e })?;
+    let second = match cfg.second_config() {
+        Some(c2) => {
+            let p2 = mux::config::plan(&c2, rate, base, enc).map_err(|e| e.context("second multiplex"))?;
+            Some((c2, p2))
+        }
+        None => None,
+    };
+    Ok((c1, p1, second))
 }
 
 /// Runs until stopped (Ok(None)) or until the transmission settings change (Ok(Some(new config))).
@@ -311,13 +481,14 @@ fn run(
 ) -> Result<Option<Config>> {
     let mut cfg = cfg.clone();
     let p = cfg.params()?;
+    let dual = cfg.dual()?;
     let ff = mux::probe_ffmpeg()?;
     logln!("[run] ffmpeg: {}", ff.summary());
     if !ff.has_x264 {
         logln!("[run] note: using MPEG-2 video. Use the ffmpeg.exe bundled with dvbt-tx for H.264 (better quality per bit).");
     }
-    let planned = mux::config::plan(&cfg, p.ts_bitrate(), opts.base_dir.as_deref(), ff.encoders())?;
     let rate = p.ts_bitrate();
+    let (c1, p1, second) = plan_both(&cfg, rate, opts.base_dir.as_deref(), ff.encoders())?;
 
     // open the output before starting encoders, so a missing HackRF fails fast
     let mut tx = None;
@@ -325,15 +496,27 @@ fn run(
     match target {
         Target::Hackrf(serial) => tx = Some(Transmit::new(&p, &Rf::from_config(&cfg), None, false, serial.clone(), false)?),
         Target::IqFile(path) => tx = Some(Transmit::new(&p, &Rf::from_config(&cfg), Some(path.clone()), false, None, path != "-")?),
-        Target::TsFile(path) => ts_out = Some((open_out(path)?, Pacer { start: Instant::now() })),
+        Target::TsFile(path) => {
+            let second_out = if second.is_some() { Some(open_out(&second_path(path))?) } else { None };
+            ts_out = Some((open_out(path)?, second_out, Pacer { start: Instant::now() }));
+        }
     }
-    status.lock().unwrap().what = match target {
-        Target::Hackrf(_) => format!("Transmitting on {:.3} MHz", cfg.transmitter.frequency_mhz),
-        Target::IqFile(f) => format!("Writing IQ to {f}"),
-        Target::TsFile(f) => format!("Recording multiplex to {f}"),
-    };
-    let mut mux = mux::Mux::start(&cfg, &planned, &ff.path)?;
-    logln!("[run] {} channels, {:.3} Mbit/s multiplex", planned.len(), rate / 1e6);
+    status.lock().unwrap().what = what(&cfg, target);
+    let summary2 = second.as_ref().map(|(c2, p2)| vec![mux::ts_summary(c2, p2)]).unwrap_or_default();
+    let mut muxes = Muxes { first: mux::Mux::start(&c1, &p1, &ff.path, &summary2)?, second: None };
+    if let Some((c2, p2)) = &second {
+        muxes.second = Some(mux::Mux::start(c2, p2, &ff.path, &[mux::ts_summary(&c1, &p1)])?);
+        logln!(
+            "[run] two multiplexes, {:.3} Mbit/s each: {:.3} MHz ({} channels) and {:.3} MHz ({} channels)",
+            rate / 1e6,
+            c1.transmitter.frequency_mhz,
+            p1.len(),
+            c2.transmitter.frequency_mhz,
+            p2.len()
+        );
+    } else {
+        logln!("[run] {} channels, {:.3} Mbit/s multiplex", p1.len(), rate / 1e6);
+    }
 
     let mut n: u64 = 0;
     let mut last_status = Instant::now();
@@ -345,14 +528,21 @@ fn run(
             if opts.seconds.map(|s| t >= s).unwrap_or(false) {
                 break;
             }
-            let pk = mux.remux.next_packet();
+            let pk = muxes.first.remux.next_packet();
+            let pk2 = muxes.second.as_mut().map(|m| m.remux.next_packet());
             if let Some(tx) = tx.as_mut() {
-                tx.push(&pk)?;
-            } else if let Some((w, pacer)) = ts_out.as_mut() {
+                match pk2 {
+                    Some(pk2) => tx.push_all(&[pk, pk2])?,
+                    None => tx.push(&pk)?,
+                }
+            } else if let Some((w, w2, pacer)) = ts_out.as_mut() {
                 if n % 1000 == 0 {
                     pacer.wait_until(t);
                 }
                 w.write_all(&pk)?;
+                if let (Some(w2), Some(pk2)) = (w2.as_mut(), pk2) {
+                    w2.write_all(&pk2)?;
+                }
             }
             n += 1;
             if last_status.elapsed() > Duration::from_millis(500) {
@@ -362,27 +552,35 @@ fn run(
                     let np = new.params();
                     let t_old = &cfg.transmitter;
                     let t_new = &new.transmitter;
-                    if np.as_ref().ok() != Some(&p) || t_old.oversample != t_new.oversample || t_old.iq_rms != t_new.iq_rms {
+                    let new_dual = new.dual();
+                    if let Err(e) = &new_dual {
+                        logln!("[error] update ignored: {e:#}");
+                    } else if np.as_ref().ok() != Some(&p)
+                        || t_old.oversample != t_new.oversample
+                        || t_old.iq_rms != t_new.iq_rms
+                        || new_dual.as_ref().ok().map(|d| d.map(|d| d.1)) != Some(dual.map(|d| d.1))
+                    {
                         if np.is_ok() {
                             restart = Some(new);
                             break;
                         }
                         logln!("[error] update ignored: {:#}", np.unwrap_err());
                     } else {
-                        match mux::config::plan(&new, rate, opts.base_dir.as_deref(), ff.encoders()) {
-                            Ok(planned) => {
-                                if t_old.frequency_mhz != t_new.frequency_mhz || t_old.tx_gain_db != t_new.tx_gain_db || t_old.amp != t_new.amp {
+                        match plan_both(&new, rate, opts.base_dir.as_deref(), ff.encoders()) {
+                            Ok((c1, p1, second)) => {
+                                let retune = Rf::from_config(&new).freq_hz != Rf::from_config(&cfg).freq_hz || t_old.tx_gain_db != t_new.tx_gain_db || t_old.amp != t_new.amp;
+                                if retune {
                                     if let Some(tx) = tx.as_ref() {
                                         tx.retune(&Rf::from_config(&new))?;
                                     }
                                 }
-                                mux.apply(&new, &planned)?;
+                                let summary2 = second.as_ref().map(|(c2, p2)| vec![mux::ts_summary(c2, p2)]).unwrap_or_default();
+                                muxes.first.apply(&c1, &p1, &summary2)?;
+                                if let (Some(m2), Some((c2, p2))) = (muxes.second.as_mut(), &second) {
+                                    m2.apply(c2, p2, &[mux::ts_summary(&c1, &p1)])?;
+                                }
                                 cfg = new;
-                                let mut st = status.lock().unwrap();
-                                st.what = match target {
-                                    Target::Hackrf(_) => format!("Transmitting on {:.3} MHz", cfg.transmitter.frequency_mhz),
-                                    _ => st.what.clone(),
-                                };
+                                status.lock().unwrap().what = what(&cfg, target);
                             }
                             Err(e) => logln!("[error] update not applied: {e:#}"),
                         }
@@ -394,10 +592,9 @@ fn run(
                     st.clipped_pct = tx.clipped_pct();
                     st.underruns = tx.underruns();
                 }
-                st.channels = mux
-                    .remux
-                    .channel_status()
-                    .into_iter()
+                st.channels = std::iter::once(&muxes.first)
+                    .chain(muxes.second.as_ref())
+                    .flat_map(|m| m.remux.channel_status())
                     .map(|(name, state, b)| ChannelState { name, state: state.to_string(), buffered_s: b })
                     .collect();
                 if last_log.elapsed() > Duration::from_secs(30) {
@@ -411,12 +608,18 @@ fn run(
     if restart.is_none() {
         stop.store(true, Ordering::Relaxed);
     }
-    mux.stop_all();
+    muxes.first.stop_all();
+    if let Some(m) = muxes.second.as_mut() {
+        m.stop_all();
+    }
     if let Some(tx) = tx.as_mut() {
         tx.finish()?;
     }
-    if let Some((w, _)) = ts_out.as_mut() {
+    if let Some((w, w2, _)) = ts_out.as_mut() {
         w.flush()?;
+        if let Some(w2) = w2.as_mut() {
+            w2.flush()?;
+        }
     }
     logln!("[run] stopped after {:.1}s", n as f64 * 1504.0 / rate);
     res.map(|_| restart)

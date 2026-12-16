@@ -82,6 +82,10 @@ enum Cmd {
         iq_rms: f32,
         #[arg(long, default_value_t = 1)]
         oversample: u32,
+        /// a second transport stream for the channel above (two multiplexes, frequency is
+        /// then the middle between them); both files are read in step
+        #[arg(long)]
+        second: Option<String>,
     },
     /// Print payload bitrates for all DVB-T parameter combinations.
     Rates {
@@ -141,7 +145,7 @@ fn main() -> Result<()> {
         }
         Cmd::Modulate {
             input, mode, constellation, code_rate, guard, bandwidth_mhz, r#loop, iq_out, format,
-            frequency_mhz, tx_gain_db, amp, iq_rms, oversample,
+            frequency_mhz, tx_gain_db, amp, iq_rms, oversample, second,
         } => {
             let p = Params {
                 mode: Mode::parse(&mode)?,
@@ -151,8 +155,11 @@ fn main() -> Result<()> {
                 bandwidth: Bandwidth::parse_mhz(bandwidth_mhz)?,
                 cell_id: None,
             };
-            let rf = Rf { freq_hz: (frequency_mhz * 1e6) as u64, tx_gain_db, amp, iq_rms, oversample };
-            cmd_modulate(&p, &input, r#loop, iq_out, &format, &rf, stop)
+            let rf = Rf { freq_hz: (frequency_mhz * 1e6) as u64, tx_gain_db, amp, iq_rms, oversample, dual: second.as_ref().map(|_| true) };
+            match second {
+                Some(second) => cmd_modulate_two(&p, &input, &second, iq_out, &format, &rf, stop),
+                None => cmd_modulate(&p, &input, r#loop, iq_out, &format, &rf, stop),
+            }
         }
         Cmd::Rates { bandwidth_mhz } => {
             let bw = Bandwidth::parse_mhz(bandwidth_mhz)?;
@@ -234,6 +241,19 @@ fn shell_quote(a: &str) -> String {
     } else {
         format!("\"{}\"", a.replace('"', "\\\""))
     }
+}
+
+/// Two files side by side (first below, second above); stops at the shorter one.
+fn cmd_modulate_two(p: &Params, a: &str, b: &str, iq_out: Option<String>, format: &str, rf: &Rf, stop: Arc<AtomicBool>) -> Result<()> {
+    let cf32 = format == "cf32";
+    let mut tx = Transmit::new(p, rf, iq_out, cf32, None, false)?;
+    let open = |f: &str| -> Result<std::io::BufReader<std::fs::File>> { Ok(std::io::BufReader::new(std::fs::File::open(f).with_context(|| format!("opening {f}"))?)) };
+    let (mut ra, mut rb) = (open(a)?, open(b)?);
+    let mut pk = [[0u8; 188]; 2];
+    while !stop.load(Ordering::Relaxed) && ra.read_exact(&mut pk[0]).is_ok() && rb.read_exact(&mut pk[1]).is_ok() {
+        tx.push_all(&pk)?;
+    }
+    tx.finish()
 }
 
 fn cmd_modulate(p: &Params, input: &str, looping: bool, iq_out: Option<String>, format: &str, rf: &Rf, stop: Arc<AtomicBool>) -> Result<()> {

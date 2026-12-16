@@ -3,7 +3,7 @@
 use dvbt_tx::dvbt::params::Params;
 use dvbt_tx::engine::{Engine, RunOptions, Target};
 use dvbt_tx::hackrf::HackRf;
-use dvbt_tx::mux::config::{self, Config, Kind, Service, AUDIO_CODECS, RESOLUTIONS, X264_PRESETS};
+use dvbt_tx::mux::config::{self, Config, Kind, SecondMux, Service, AUDIO_CODECS, RESOLUTIONS, X264_PRESETS};
 use dvbt_tx::mux::FfmpegInfo;
 use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Color32, RichText};
@@ -31,6 +31,10 @@ struct App {
     path: Option<PathBuf>,
     dirty: bool,
     selected: usize,
+    /// which multiplex's channels are shown (0 = first, 1 = second)
+    mux: usize,
+    /// the second multiplex while it is switched off (so switching it back on restores it)
+    second_stash: Option<SecondMux>,
     engine: Option<Engine>,
     hackrf_info: Option<(bool, String)>,
     message: Option<(bool, String)>,
@@ -65,6 +69,8 @@ impl App {
             path: None,
             dirty: false,
             selected: 0,
+            mux: 0,
+            second_stash: None,
             engine: None,
             hackrf_info: None,
             message: None,
@@ -90,6 +96,7 @@ impl App {
                 self.path = Some(p);
                 self.dirty = false;
                 self.selected = 0;
+                self.mux = 0;
             }
             Err(e) => self.message = Some((false, format!("{e:#}"))),
         }
@@ -173,6 +180,7 @@ impl eframe::App for App {
                         self.cfg = Config::starter();
                         self.path = None;
                         self.selected = 0;
+                        self.mux = 0;
                         self.dirty = true;
                     }
                     if ui.button("Open…").clicked() {
@@ -211,7 +219,7 @@ impl eframe::App for App {
 
         // ---------------- MHEG page editor (a window over everything)
         let base = self.base_dir();
-        if let Some(s) = self.cfg.services.get_mut(self.selected) {
+        if let Some(s) = services(&mut self.cfg, self.mux).get_mut(self.selected) {
             self.dirty |= crate::mheg_gui::window(&ctx, s, base.as_deref());
         }
     }
@@ -224,7 +232,91 @@ impl eframe::App for App {
     }
 }
 
+/// The channel list of multiplex `mux` (0 = first, 1 = second if there is one).
+fn services(cfg: &mut Config, mux: usize) -> &mut Vec<Service> {
+    match cfg.second.as_mut() {
+        Some(m) if mux == 1 => &mut m.services,
+        _ => &mut cfg.services,
+    }
+}
+
+/// "UHF 33 (570 MHz)", or the frequency when it is off the UHF raster.
+fn uhf_label(f: f64) -> String {
+    let c = ((f - 306.0) / 8.0).round();
+    if (21.0..=69.0).contains(&c) && (f - (306.0 + 8.0 * c)).abs() < 1e-6 {
+        format!("UHF {c} ({f:.0} MHz)")
+    } else {
+        format!("{f:.3} MHz")
+    }
+}
+
 impl App {
+    /// Off / on the channel above / below; keeps the second multiplex next to the first.
+    fn second_mux_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut ch = false;
+        let (f1, bw) = (self.cfg.transmitter.frequency_mhz, self.cfg.transmitter.bandwidth_mhz as f64);
+        // follow the first multiplex when its frequency or bandwidth changes
+        if let Some(m) = self.cfg.second.as_mut() {
+            let side = if m.frequency_mhz >= f1 { 1.0 } else { -1.0 };
+            let want = f1 + side * bw;
+            if (m.frequency_mhz - want).abs() > 1e-6 {
+                m.frequency_mhz = want;
+                ch = true;
+            }
+        }
+        let cur = match &self.cfg.second {
+            None => 0,
+            Some(m) if m.frequency_mhz > f1 => 1,
+            Some(_) => 2,
+        };
+        ui.label(RichText::new("Second multiplex").strong()).on_hover_text(
+            "A second multiplex with its own channels on the channel next to this one, sent by the same HackRF (both at once, each 3 dB weaker). Same modulation settings; TVs find both when they scan.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (i, label) in [(0, "Off".to_string()), (1, format!("Above: {}", uhf_label(f1 + bw))), (2, format!("Below: {}", uhf_label(f1 - bw)))] {
+                if ui.selectable_label(cur == i, label).clicked() && cur != i {
+                    if i == 0 {
+                        self.second_stash = self.cfg.second.take();
+                        self.mux = 0;
+                        self.selected = 0;
+                    } else {
+                        let f = if i == 1 { f1 + bw } else { f1 - bw };
+                        let first_lcn = self.cfg.services.iter().map(|s| s.lcn).max().unwrap_or(0);
+                        let tsid = if self.cfg.network.transport_stream_id == 2 { 3 } else { 2 };
+                        let mut m = self.cfg.second.take().or_else(|| self.second_stash.take()).unwrap_or_else(|| {
+                            let mut s = Config::starter().services[0].clone();
+                            s.name = format!("Channel {}", first_lcn + 1);
+                            s.lcn = first_lcn + 1;
+                            s.video_kbps = None;
+                            SecondMux { frequency_mhz: f, transport_stream_id: tsid, services: vec![s] }
+                        });
+                        m.frequency_mhz = f;
+                        self.cfg.second = Some(m);
+                        self.mux = 1;
+                        self.selected = 0;
+                    }
+                    ch = true;
+                }
+            }
+        });
+        if let Some(m) = &self.cfg.second {
+            let sr = self.cfg.params().map(|p| p.sample_rate() * 2.0 / 1e6).unwrap_or(0.0);
+            ui.label(
+                RichText::new(format!(
+                    "The HackRF tunes to {:.3} MHz, between the two, at {sr:.2} MS/s (about {:.0} MB/s over USB, like 2x oversampling).",
+                    (f1 + m.frequency_mhz) / 2.0,
+                    sr * 2.0
+                ))
+                .weak()
+                .small(),
+            );
+            if let Err(e) = self.cfg.dual() {
+                ui.colored_label(Color32::LIGHT_RED, format!("{e:#}"));
+            }
+        }
+        ch
+    }
+
     fn transmitter_ui(&mut self, ui: &mut egui::Ui) {
         let mut ch = false;
         let t = &mut self.cfg.transmitter;
@@ -273,6 +365,8 @@ impl App {
         if let Ok(p) = self.cfg.params() {
             ui.label(RichText::new(format!("Multiplex capacity: {:.3} Mbit/s", p.ts_bitrate() / 1e6)).strong());
         }
+        ui.add_space(6.0);
+        ch |= self.second_mux_ui(ui);
 
         ui.add_space(10.0);
         ui.heading("HackRF");
@@ -387,24 +481,45 @@ impl App {
 
     fn channels_ui(&mut self, ui: &mut egui::Ui) {
         let mut ch = false;
+        if self.cfg.second.is_none() {
+            self.mux = 0;
+        }
         let payload = self.cfg.params().map(|p: Params| p.ts_bitrate()).unwrap_or(0.0);
-        let plan = config::plan_rates(&self.cfg, payload);
+        let mux_cfg = if self.mux == 1 { self.cfg.second_config().unwrap_or_else(|| self.cfg.first()) } else { self.cfg.first() };
+        let plan = config::plan_rates(&mux_cfg, payload);
 
         ui.horizontal(|ui| {
             ui.heading("Channels");
+            if let Some(m) = &self.cfg.second {
+                let f1 = self.cfg.transmitter.frequency_mhz;
+                for (i, f) in [(0usize, f1), (1, m.frequency_mhz)] {
+                    if ui.selectable_label(self.mux == i, format!("Multiplex {} · {}", i + 1, uhf_label(f))).clicked() && self.mux != i {
+                        self.mux = i;
+                        self.selected = 0;
+                    }
+                }
+                ui.separator();
+            }
             if ui.button("+ Add channel").clicked() {
-                let lcn = self.cfg.services.iter().map(|s| s.lcn).max().unwrap_or(0) + 1;
-                let mut s = self.cfg.services.first().cloned().unwrap_or_else(|| Config::starter().services[0].clone());
+                let second = self.cfg.second.iter().flat_map(|m| m.services.iter());
+                let lcn = self.cfg.services.iter().chain(second).map(|s| s.lcn).max().unwrap_or(0) + 1;
+                // a fresh channel; only the encoding choices are copied from the first one
+                // (not its MHEG app, teletext, provider or source options)
+                let mut s = Config::starter().services[0].clone();
+                if let Some(f) = self.cfg.services.first() {
+                    s.video_codec = f.video_codec.clone().filter(|c| c != "copy");
+                    s.audio_codec = f.audio_codec.clone().filter(|c| c != "copy");
+                    s.audio_kbps = f.audio_kbps;
+                    s.x264_preset = f.x264_preset.clone();
+                    s.fps = f.fps;
+                    s.aspect = f.aspect.clone();
+                }
                 s.name = format!("Channel {lcn}");
                 s.lcn = lcn;
-                s.source = "test".into();
-                s.slides = None;
-                s.audio_source = None;
-                s.service_id = None;
                 s.video_kbps = None;
-                s.kind = Kind::Tv;
-                self.cfg.services.push(s);
-                self.selected = self.cfg.services.len() - 1;
+                let list = services(&mut self.cfg, self.mux);
+                list.push(s);
+                self.selected = list.len() - 1;
                 ch = true;
             }
         });
@@ -433,8 +548,9 @@ impl App {
                 ui.strong("Rate");
                 ui.strong("");
                 ui.end_row();
-                let n = self.cfg.services.len();
-                for (i, s) in self.cfg.services.iter().enumerate() {
+                let list = services(&mut self.cfg, self.mux);
+                let n = list.len();
+                for (i, s) in list.iter().enumerate() {
                     ui.label(s.lcn.to_string());
                     if ui.selectable_label(self.selected == i, &s.name).clicked() {
                         self.selected = i;
@@ -461,18 +577,19 @@ impl App {
             });
         });
         if let Some((i, a)) = action {
+            let list = services(&mut self.cfg, self.mux);
             match a {
                 -1 => {
-                    self.cfg.services.swap(i, i - 1);
+                    list.swap(i, i - 1);
                     self.selected = i - 1;
                 }
                 1 => {
-                    self.cfg.services.swap(i, i + 1);
+                    list.swap(i, i + 1);
                     self.selected = i + 1;
                 }
                 _ => {
-                    self.cfg.services.remove(i);
-                    self.selected = self.selected.min(self.cfg.services.len() - 1);
+                    list.remove(i);
+                    self.selected = self.selected.min(list.len().saturating_sub(1));
                 }
             }
             ch = true;
@@ -480,7 +597,7 @@ impl App {
 
         ui.separator();
         let base = self.base_dir();
-        if let Some(s) = self.cfg.services.get_mut(self.selected) {
+        if let Some(s) = services(&mut self.cfg, self.mux).get_mut(self.selected) {
             ch |= service_editor(ui, s, base);
         }
         self.dirty |= ch;

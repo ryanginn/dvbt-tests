@@ -51,15 +51,17 @@ pub fn window(ctx: &egui::Context, s: &mut Service, base: Option<&Path>) -> bool
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
+            let lcn = s.lcn;
             let app = s.mheg.as_mut().unwrap();
-            ch |= editor(ui, app, base, video);
+            ch |= editor(ui, app, base, video, lcn);
         });
     ctx.data_mut(|d| d.insert_temp(open_id(), is_open));
     ch
 }
 
-fn editor(ui: &mut egui::Ui, app: &mut MhegApp, base: Option<&Path>, video: bool) -> bool {
-    let sid = egui::Id::NULL.with("mheg_editor_state");
+fn editor(ui: &mut egui::Ui, app: &mut MhegApp, base: Option<&Path>, video: bool, channel: u16) -> bool {
+    // which page/layer is selected is remembered per channel
+    let sid = egui::Id::NULL.with(("mheg_editor_state", channel));
     let mut st: State = ui.data(|d| d.get_temp(sid)).unwrap_or_default();
     let mut ch = false;
     if app.pages.is_empty() {

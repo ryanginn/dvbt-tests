@@ -25,6 +25,18 @@ pub fn no_window(c: &mut Command) -> &mut Command {
     c
 }
 
+/// Like [`no_window`], and the encoder runs at below-normal priority: the modulator must
+/// never wait for the CPU (the HackRF would run dry), while an encoder that falls behind
+/// only makes its own channel rebuffer.
+pub fn encoder_process(c: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000 | 0x0000_4000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    }
+    c
+}
+
 /// ffmpeg to use: $DVBT_FFMPEG, else ffmpeg(.exe) next to dvbt-tx (the bundled one),
 /// else ffmpeg/bin/ffmpeg(.exe) next to it, else whatever is on PATH.
 pub fn ffmpeg_bin() -> String {
@@ -155,7 +167,7 @@ impl Runner {
             let p = p2;
             let mut generation = 0u32;
             while !stop2.load(Ordering::Relaxed) {
-                let spawned = no_window(&mut Command::new(&ffmpeg))
+                let spawned = encoder_process(&mut Command::new(&ffmpeg))
                     .args(&p.ffmpeg_args)
                     .stdin(if p.epg_url.is_some() { Stdio::piped() } else { Stdio::null() })
                     .stdout(Stdio::piped())
@@ -251,7 +263,16 @@ impl Runner {
     }
 }
 
-fn mux_info(cfg: &Config, planned: &[Planned], version: u8) -> Result<si::MuxInfo> {
+/// How a multiplex appears in the other multiplex's NIT.
+pub fn ts_summary(cfg: &Config, planned: &[Planned]) -> si::OtherTs {
+    si::OtherTs {
+        tsid: cfg.network.transport_stream_id,
+        frequency_hz: (cfg.transmitter.frequency_mhz * 1e6).round() as u64,
+        services: planned.iter().map(|p| (p.service_id, p.service_type, p.lcn, p.visible)).collect(),
+    }
+}
+
+fn mux_info(cfg: &Config, planned: &[Planned], version: u8, others: &[si::OtherTs]) -> Result<si::MuxInfo> {
     Ok(si::MuxInfo {
         tsid: cfg.network.transport_stream_id,
         onid: cfg.network.original_network_id,
@@ -274,6 +295,7 @@ fn mux_info(cfg: &Config, planned: &[Planned], version: u8) -> Result<si::MuxInf
         params: cfg.params()?,
         lcn_pds: cfg.network.lcn_pds(),
         version,
+        others: others.to_vec(),
     })
 }
 
@@ -291,9 +313,9 @@ pub struct Mux {
 }
 
 impl Mux {
-    pub fn start(cfg: &Config, planned: &[Planned], ffmpeg: &str) -> Result<Mux> {
+    pub fn start(cfg: &Config, planned: &[Planned], ffmpeg: &str, others: &[si::OtherTs]) -> Result<Mux> {
         let params = cfg.params()?;
-        let mut remux = Remux::new(mux_info(cfg, planned, 0)?, params.ts_bitrate());
+        let mut remux = Remux::new(mux_info(cfg, planned, 0, others)?, params.ts_bitrate());
         let epg = epg::EpgStore::default();
         remux.set_epg(epg.clone());
         let mut m = Mux { remux, runners: Vec::new(), ffmpeg: ffmpeg.to_string(), oc_versions: Default::default(), oc_workers: Default::default(), epg };
@@ -342,7 +364,7 @@ impl Mux {
 
     /// Apply a new line-up: only channels whose encoding changed are restarted.
     /// (Transmission parameters must be unchanged; the caller restarts for those.)
-    pub fn apply(&mut self, cfg: &Config, planned: &[Planned]) -> Result<()> {
+    pub fn apply(&mut self, cfg: &Config, planned: &[Planned], others: &[si::OtherTs]) -> Result<()> {
         let mut changed = 0;
         // stop removed or changed encoders
         let mut keep = Vec::new();
@@ -376,7 +398,7 @@ impl Mux {
                 }
             }
         }
-        self.remux.set_info(mux_info(cfg, planned, 0)?);
+        self.remux.set_info(mux_info(cfg, planned, 0, others)?);
         crate::logln!("[mux] line-up updated: {} channel(s), {} encoder change(s), tables version {}", planned.len(), changed, self.remux.version());
         Ok(())
     }

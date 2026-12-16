@@ -117,6 +117,17 @@ pub struct MuxInfo {
     pub lcn_pds: Option<u32>,
     /// version_number of PAT/SDT/NIT, bumped whenever the line-up changes
     pub version: u8,
+    /// the network's other multiplexes (listed in the NIT)
+    pub others: Vec<OtherTs>,
+}
+
+/// Another transport stream of the network, for the NIT.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtherTs {
+    pub tsid: u16,
+    pub frequency_hz: u64,
+    /// (service_id, service_type, lcn, visible)
+    pub services: Vec<(u16, u8, u16, bool)>,
 }
 
 pub fn pat(m: &MuxInfo) -> Vec<u8> {
@@ -152,23 +163,43 @@ pub fn sdt(m: &MuxInfo) -> Vec<u8> {
 }
 
 pub fn nit(m: &MuxInfo) -> Vec<u8> {
-    let p = &m.params;
     let mut b = Vec::new();
     let nd = descriptor(0x40, &dvb_text(&m.network_name));
     b.extend_from_slice(&(0xf000u16 | nd.len() as u16).to_be_bytes());
     b.extend_from_slice(&nd);
-    // transport stream loop
+    // transport stream loop: this multiplex, then the network's others
+    let own = OtherTs {
+        tsid: m.tsid,
+        frequency_hz: m.frequency_hz,
+        services: m.services.iter().map(|s| (s.service_id, s.service_type, s.lcn, s.visible)).collect(),
+    };
+    let mut ts = Vec::new();
+    for o in std::iter::once(&own).chain(m.others.iter()) {
+        let td = nit_ts_descriptors(m, o);
+        ts.extend_from_slice(&o.tsid.to_be_bytes());
+        ts.extend_from_slice(&m.onid.to_be_bytes());
+        ts.extend_from_slice(&(0xf000u16 | td.len() as u16).to_be_bytes());
+        ts.extend_from_slice(&td);
+    }
+    b.extend_from_slice(&(0xf000u16 | ts.len() as u16).to_be_bytes());
+    b.extend_from_slice(&ts);
+    long_section(0x40, m.network_id, m.version, &b, true)
+}
+
+/// Service list, terrestrial delivery and channel number descriptors of one multiplex.
+fn nit_ts_descriptors(m: &MuxInfo, o: &OtherTs) -> Vec<u8> {
+    let p = &m.params;
     let mut td = Vec::new();
     // service_list_descriptor
     let mut sl = Vec::new();
-    for s in &m.services {
-        sl.extend_from_slice(&s.service_id.to_be_bytes());
-        sl.push(s.service_type);
+    for (sid, st, _, _) in &o.services {
+        sl.extend_from_slice(&sid.to_be_bytes());
+        sl.push(*st);
     }
     td.extend(descriptor(0x41, &sl));
     // terrestrial_delivery_system_descriptor
     let mut t = Vec::new();
-    t.extend_from_slice(&((m.frequency_hz / 10) as u32).to_be_bytes());
+    t.extend_from_slice(&((o.frequency_hz / 10) as u32).to_be_bytes());
     let bw = match p.bandwidth.mhz() {
         8 => 0,
         7 => 1,
@@ -184,22 +215,14 @@ pub fn nit(m: &MuxInfo) -> Vec<u8> {
     if let Some(pds) = m.lcn_pds {
         td.extend(descriptor(0x5f, &pds.to_be_bytes()));
         let mut lcn = Vec::new();
-        for s in &m.services {
-            lcn.extend_from_slice(&s.service_id.to_be_bytes());
-            let visible = if s.visible { 0x8000 } else { 0 };
-            lcn.extend_from_slice(&(visible | 0x7c00u16 | (s.lcn & 0x03ff)).to_be_bytes());
+        for (sid, _, n, visible) in &o.services {
+            lcn.extend_from_slice(&sid.to_be_bytes());
+            let visible = if *visible { 0x8000 } else { 0 };
+            lcn.extend_from_slice(&(visible | 0x7c00u16 | (n & 0x03ff)).to_be_bytes());
         }
         td.extend(descriptor(0x83, &lcn));
     }
-
-    let mut ts = Vec::new();
-    ts.extend_from_slice(&m.tsid.to_be_bytes());
-    ts.extend_from_slice(&m.onid.to_be_bytes());
-    ts.extend_from_slice(&(0xf000u16 | td.len() as u16).to_be_bytes());
-    ts.extend_from_slice(&td);
-    b.extend_from_slice(&(0xf000u16 | ts.len() as u16).to_be_bytes());
-    b.extend_from_slice(&ts);
-    long_section(0x40, m.network_id, m.version, &b, true)
+    td
 }
 
 fn bcd(x: u32) -> u8 {
@@ -300,6 +323,7 @@ mod tests {
             lcn_pds: Some(0x28),
             params: Params::default(),
             version: 3,
+            others: vec![OtherTs { tsid: 2, frequency_hz: 514_000_000, services: vec![(0x105, 0x19, 5, true)] }],
         };
         for (sec, b1) in [(pat(&m), 0xb0), (sdt(&m), 0xf0), (nit(&m), 0xf0)] {
             assert_eq!(crc32_mpeg(&sec), 0, "table 0x{:02x}", sec[0]);
@@ -307,6 +331,11 @@ mod tests {
             assert_eq!((sec[5] >> 1) & 0x1f, 3, "version");
             assert_eq!(((sec[1] as usize & 0x0f) << 8) + sec[2] as usize + 3, sec.len());
         }
+        // the NIT lists both multiplexes, each with its frequency and channel numbers
+        let n = nit(&m);
+        let has = |pat: &[u8]| n.windows(pat.len()).any(|w| w == pat);
+        assert!(has(&(506_000_000u32 / 10).to_be_bytes()) && has(&(514_000_000u32 / 10).to_be_bytes()));
+        assert!(has(&[0x01, 0x05, 0xfc, 0x05])); // service 0x105 -> LCN 5, visible
     }
     #[test]
     fn mjd() {

@@ -94,64 +94,88 @@ impl Modulator {
     }
 }
 
-/// 2x polyphase interpolator (Kaiser-windowed sinc) to push DAC images away.
+/// 2x interpolator (Kaiser-windowed half-band sinc) to push DAC images away.
+///
+/// The cutoff is half the input rate, so it is a half-band filter: one polyphase branch is
+/// a plain delay and only the other (48 taps) needs multiplying. History is kept as separate
+/// real/imaginary arrays so the dot products vectorise.
 pub struct Interp2 {
-    taps_even: Vec<f32>,
-    taps_odd: Vec<f32>,
-    hist: Vec<Complex32>,
+    /// taps of the computing branch, reversed (oldest sample first)
+    taps: Vec<f32>,
+    /// position (from the oldest sample in the window) of the delay branch's single tap
+    delay: usize,
+    delay_gain: f32,
+    re: Vec<f32>,
+    im: Vec<f32>,
+}
+
+/// Full 95-tap prototype (even taps = branch 0, odd taps = branch 1).
+fn interp2_taps() -> Vec<f64> {
+    let n = 95usize;
+    let mid = (n - 1) as f64 / 2.0;
+    let fc = 0.25f64; // cutoff relative to output rate (= input Nyquist)
+    let beta = 7.0f64;
+    let i0 = |x: f64| {
+        let mut s = 1.0;
+        let mut t = 1.0;
+        for k in 1..30 {
+            t *= (x / 2.0) / k as f64;
+            s += t * t;
+        }
+        s
+    };
+    (0..n)
+        .map(|i| {
+            let x = i as f64 - mid;
+            let sinc = if x == 0.0 { 2.0 * fc } else { (2.0 * std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x) };
+            let r = x / mid;
+            let w = i0(beta * (1.0 - r * r).max(0.0).sqrt()) / i0(beta);
+            sinc * w * 2.0 // gain 2 compensates zero stuffing
+        })
+        .collect()
+}
+
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for k in 0..8 {
+            acc[k] += x[k] * y[k];
+        }
+    }
+    let mut s: f32 = acc.iter().sum();
+    for (x, y) in ra.iter().zip(rb) {
+        s += x * y;
+    }
+    s
 }
 
 impl Interp2 {
     pub fn new() -> Self {
-        let n = 95usize;
-        let mid = (n - 1) as f64 / 2.0;
-        let fc = 0.25f64; // cutoff relative to output rate (= input Nyquist)
-        let beta = 7.0f64;
-        let i0 = |x: f64| {
-            let mut s = 1.0;
-            let mut t = 1.0;
-            for k in 1..30 {
-                t *= (x / 2.0) / k as f64;
-                s += t * t;
-            }
-            s
-        };
-        let mut taps = Vec::with_capacity(n);
-        for i in 0..n {
-            let x = i as f64 - mid;
-            let sinc = if x == 0.0 {
-                2.0 * fc
-            } else {
-                (2.0 * std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x)
-            };
-            let r = x / mid;
-            let w = i0(beta * (1.0 - r * r).max(0.0).sqrt()) / i0(beta);
-            taps.push(sinc * w * 2.0); // gain 2 compensates zero stuffing
-        }
-        let taps_even: Vec<f32> = taps.iter().step_by(2).map(|&x| x as f32).collect();
-        let taps_odd: Vec<f32> = taps.iter().skip(1).step_by(2).map(|&x| x as f32).collect();
-        Interp2 { hist: vec![Complex32::new(0.0, 0.0); taps_even.len()], taps_even, taps_odd }
+        let taps = interp2_taps();
+        let even: Vec<f32> = taps.iter().step_by(2).map(|&x| x as f32).collect();
+        let odd: Vec<f32> = taps.iter().skip(1).step_by(2).map(|&x| x as f32).collect();
+        let l = even.len();
+        // the odd branch is (all but) one tap of 1.0
+        let (j, g) = odd.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|(j, g)| (j, *g)).unwrap();
+        Interp2 { taps: even.iter().rev().copied().collect(), delay: l - 1 - j, delay_gain: g, re: vec![0.0; l], im: vec![0.0; l] }
     }
 
     pub fn process(&mut self, input: &[Complex32], out: &mut Vec<Complex32>) {
-        // history kept as a sliding window in a growable buffer (newest last)
-        let l = self.taps_even.len();
-        self.hist.extend_from_slice(input);
+        let l = self.taps.len();
+        self.re.extend(input.iter().map(|c| c.re));
+        self.im.extend(input.iter().map(|c| c.im));
         out.reserve(input.len() * 2);
         for i in 0..input.len() {
-            let w = &self.hist[i + 1..i + 1 + l];
-            let mut a = Complex32::new(0.0, 0.0);
-            let mut b = Complex32::new(0.0, 0.0);
-            for j in 0..l {
-                let h = w[l - 1 - j];
-                a += h * self.taps_even[j];
-                b += h * self.taps_odd.get(j).copied().unwrap_or(0.0);
-            }
-            out.push(a);
-            out.push(b);
+            let (wr, wi) = (&self.re[i + 1..i + 1 + l], &self.im[i + 1..i + 1 + l]);
+            out.push(Complex32::new(dot(wr, &self.taps), dot(wi, &self.taps)));
+            out.push(Complex32::new(wr[self.delay] * self.delay_gain, wi[self.delay] * self.delay_gain));
         }
-        let keep = self.hist.len() - l;
-        self.hist.drain(..keep);
+        let keep = self.re.len() - l;
+        self.re.drain(..keep);
+        self.im.drain(..keep);
     }
 }
 
@@ -177,5 +201,53 @@ pub fn to_cs8(samples: &[Complex32], gain: f32, out: &mut Vec<u8>, clipped: &mut
             };
             out.push(y as i8 as u8);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The full polyphase filter, computed the slow way.
+    fn reference(input: &[Complex32]) -> Vec<Complex32> {
+        let taps = interp2_taps();
+        let even: Vec<f32> = taps.iter().step_by(2).map(|&x| x as f32).collect();
+        let odd: Vec<f32> = taps.iter().skip(1).step_by(2).map(|&x| x as f32).collect();
+        let l = even.len();
+        let mut hist = vec![Complex32::new(0.0, 0.0); l];
+        hist.extend_from_slice(input);
+        let mut out = Vec::new();
+        for i in 0..input.len() {
+            let w = &hist[i + 1..i + 1 + l];
+            let (mut a, mut b) = (Complex32::new(0.0, 0.0), Complex32::new(0.0, 0.0));
+            for j in 0..l {
+                a += w[l - 1 - j] * even[j];
+                b += w[l - 1 - j] * odd.get(j).copied().unwrap_or(0.0);
+            }
+            out.push(a);
+            out.push(b);
+        }
+        out
+    }
+
+    #[test]
+    fn interp2_matches_full_filter() {
+        let mut x = 12345u32;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as f32 / u32::MAX as f32 - 0.5
+        };
+        let input: Vec<Complex32> = (0..3000).map(|_| Complex32::new(rnd(), rnd())).collect();
+        let want = reference(&input);
+        let mut ip = Interp2::new();
+        let mut got = Vec::new();
+        for chunk in input.chunks(777) {
+            ip.process(chunk, &mut got);
+        }
+        assert_eq!(got.len(), want.len());
+        let err = got.iter().zip(&want).map(|(a, b)| (a - b).norm()).fold(0f32, f32::max);
+        assert!(err < 1e-5, "max error {err}");
     }
 }

@@ -13,7 +13,23 @@ pub struct Config {
     pub network: Network,
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
+    /// a second multiplex on the next channel up or down, sent by the same HackRF
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second: Option<SecondMux>,
 }
+
+/// The second multiplex: same transmission settings and network, its own channels.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct SecondMux {
+    /// must be the channel right above or below the first (frequency ± bandwidth)
+    pub frequency_mhz: f64,
+    #[serde(default = "d_tsid2")]
+    pub transport_stream_id: u16,
+    #[serde(default, rename = "service")]
+    pub services: Vec<Service>,
+}
+fn d_tsid2() -> u16 { 2 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
@@ -258,7 +274,8 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let mut c: Config = toml::from_str(&s).context("parsing config")?;
-        for s in c.services.iter_mut() {
+        let second = c.second.iter_mut().flat_map(|m| m.services.iter_mut());
+        for s in c.services.iter_mut().chain(second) {
             if let Some(m) = s.mheg.as_mut() {
                 m.upgrade();
             }
@@ -290,6 +307,43 @@ video_kbps = 2500
 "#,
         )
         .unwrap()
+    }
+
+    /// The first multiplex on its own (without the second).
+    pub fn first(&self) -> Config {
+        Config { second: None, ..self.clone() }
+    }
+
+    /// The second multiplex as a config of its own: shared transmitter and network settings,
+    /// its own frequency, transport stream id and channels.
+    pub fn second_config(&self) -> Option<Config> {
+        let m = self.second.as_ref()?;
+        let mut c = self.first();
+        c.transmitter.frequency_mhz = m.frequency_mhz;
+        c.network.transport_stream_id = m.transport_stream_id;
+        c.services = m.services.clone();
+        Some(c)
+    }
+
+    /// For two multiplexes: (HackRF centre frequency in Hz, true if the first is the lower).
+    pub fn dual(&self) -> Result<Option<(u64, bool)>> {
+        let Some(m) = &self.second else { return Ok(None) };
+        let (f1, f2, bw) = (self.transmitter.frequency_mhz, m.frequency_mhz, self.transmitter.bandwidth_mhz as f64);
+        if ((f2 - f1).abs() - bw).abs() > 0.001 {
+            bail!("the second multiplex must be on the channel right next to the first ({:.3} or {:.3} MHz)", f1 - bw, f1 + bw);
+        }
+        if m.transport_stream_id == self.network.transport_stream_id {
+            bail!("the two multiplexes need different transport stream ids");
+        }
+        if m.services.is_empty() {
+            bail!("the second multiplex has no channels");
+        }
+        for s in &m.services {
+            if let Some(o) = self.services.iter().find(|o| o.lcn == s.lcn) {
+                bail!("{} and {} have the same channel number {} (they must differ across both multiplexes)", o.name, s.name, s.lcn);
+            }
+        }
+        Ok(Some((((f1 + f2) / 2.0 * 1e6).round() as u64, f1 < f2)))
     }
 
     pub fn params(&self) -> Result<Params> {
