@@ -94,6 +94,8 @@ pub struct InputOpts {
     pub snoop_type: Option<bool>,
     /// insert teletext from this folder of .tti files, on this PID
     pub teletext: Option<(std::path::PathBuf, u16)>,
+    /// source arrives in bursts (HLS segments): buffer more before starting and allow a deeper queue
+    pub bursty: bool,
 }
 
 /// Teletext packets per second per channel (3 lines each: 150 lines/s, ~75 kbit/s).
@@ -265,11 +267,12 @@ impl Remux {
                 g.q.pop_front();
             }
             let pkt_t = 1504.0 / inp.rate;
+            let (prebuffer, max_queue) = if inp.opts.bursty { (4.0, 20.0) } else { (self.prebuffer, 4.0) };
             match inp.anchor {
                 None => {
                     if let Some(front) = g.q.front() {
                         let span = (g.last_idx - front.idx) as f64 * pkt_t;
-                        if span >= self.prebuffer {
+                        if span >= prebuffer {
                             inp.anchor = Some(t - front.idx as f64 * pkt_t);
                             if self.log {
                                 crate::logln!("[mux] {}: started ({:.2}s buffered)", inp.name, span);
@@ -286,12 +289,12 @@ impl Remux {
                         inp.anchor = None;
                     } else if let Some(front) = g.q.front() {
                         let buffered = (g.last_idx - front.idx) as f64 * pkt_t;
-                        if buffered > 4.0 {
+                        if buffered > max_queue {
                             if self.log {
                                 crate::logln!("[mux] {}: input running fast ({buffered:.1}s queued), resyncing", inp.name);
                             }
                             while let Some(f) = g.q.front() {
-                                if (g.last_idx - f.idx) as f64 * pkt_t > self.prebuffer {
+                                if (g.last_idx - f.idx) as f64 * pkt_t > prebuffer {
                                     g.q.pop_front();
                                 } else {
                                     break;

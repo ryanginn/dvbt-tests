@@ -312,6 +312,8 @@ pub struct Planned {
     /// teletext folder (resolved) and its PID
     pub teletext: Option<(std::path::PathBuf, u16)>,
     pub hd: bool,
+    /// HLS source: segments arrive in bursts
+    pub bursty: bool,
 }
 
 fn is_local(src: &str) -> bool {
@@ -533,6 +535,10 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             ffmpeg_args: if build_args { a } else { Vec::new() },
             copy,
             hd,
+            bursty: [Some(s.source.as_str()), s.audio_source.as_deref()].iter().flatten().any(|u| {
+                let u = u.to_ascii_lowercase();
+                u.contains(".m3u8") || u.contains("/hls")
+            }),
             teletext: s.teletext.as_ref().filter(|_| has_teletext(s)).map(|d| (std::path::PathBuf::from(d), es_pid + 0x0e)),
         });
     }

@@ -281,7 +281,7 @@ impl Mux {
 
     fn add(&mut self, p: Planned) {
         let q: SharedQueue = Arc::new(Mutex::new(InputQueue::default()));
-        let opts = remux::InputOpts { pmt_pid: p.pmt_pid, snoop_type: p.copy.then_some(p.hd), teletext: p.teletext.clone() };
+        let opts = remux::InputOpts { pmt_pid: p.pmt_pid, snoop_type: p.copy.then_some(p.hd), teletext: p.teletext.clone(), bursty: p.bursty };
         self.remux.add_input(p.service_id, &p.name, q.clone(), p.mux_bps as f64, opts);
         self.runners.push(Runner::spawn(p, self.ffmpeg.clone(), q));
     }
