@@ -762,7 +762,7 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
         ui.label("Source");
         ui.vertical(|ui| {
             ch |= ui
-                .add(egui::TextEdit::singleline(&mut s.source).desired_width(460.0).hint_text("http://tvheadend:9981/stream/channel/… · https://…m3u8 · rtmp://… · file"))
+                .add(egui::TextEdit::singleline(&mut s.source).desired_width(460.0).hint_text("http://tvheadend:9981/stream/channel/… · https://…m3u8 · https://…mpd · rtmp://… · file"))
                 .changed();
             ui.horizontal(|ui| {
                 if ui.button("Test pattern").clicked() {

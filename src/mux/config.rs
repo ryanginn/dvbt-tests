@@ -246,8 +246,7 @@ impl Service {
     }
     /// The source is a live transport stream over HTTP (not HLS), such as a TVHeadend link.
     pub fn live_ts_source(&self) -> bool {
-        let s = self.source.trim().to_ascii_lowercase();
-        (s.starts_with("http://") || s.starts_with("https://")) && !s.contains(".m3u8") && !s.contains("/hls") && self.slides.is_none()
+        self.slides.is_none() && is_live_ts_url(&self.source)
     }
     /// The guide is passed through (needs a live TS source over HTTP).
     pub fn epg_on(&self) -> bool {
@@ -411,6 +410,31 @@ pub struct Planned {
     pub mheg: Option<(super::mheg::MhegApp, Option<std::path::PathBuf>)>,
     /// guide pass-through: dvbt-tx fetches this URL itself, reads its EIT and feeds ffmpeg
     pub epg_url: Option<String>,
+}
+
+/// A live MPEG-TS stream over http(s): a link without a file extension (TVHeadend's
+/// `/stream/channel/...`, most IPTV panels) or ending in .ts. Not HLS/DASH manifests or files.
+pub fn is_live_ts_url(u: &str) -> bool {
+    let s = u.trim().to_ascii_lowercase();
+    if !(s.starts_with("http://") || s.starts_with("https://")) {
+        return false;
+    }
+    let path = s.split(['?', '#']).next().unwrap_or("");
+    let path = path.splitn(4, '/').nth(3).unwrap_or(""); // after scheme://host/
+    if path.contains("hls") || path.contains("dash") || path.contains("manifest") {
+        return false;
+    }
+    let last = path.rsplit('/').next().unwrap_or("");
+    match last.rsplit_once('.') {
+        Some((_, ext)) => matches!(ext, "ts" | "m2ts" | "mts" | "trp"),
+        None => true,
+    }
+}
+
+/// HLS or DASH: segments arrive in bursts.
+pub fn is_segmented_url(u: &str) -> bool {
+    let u = u.to_ascii_lowercase();
+    u.contains(".m3u8") || u.contains("/hls") || u.contains(".mpd") || u.contains("/dash")
 }
 
 fn is_local(src: &str) -> bool {
@@ -655,10 +679,7 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             hd,
             epg_url: s.epg_on().then(|| s.source.trim().to_string()),
             mheg: s.mheg.clone().filter(|m| !m.pages.is_empty()).map(|m| (m, base_dir.map(|b| b.to_path_buf()))),
-            bursty: [Some(s.source.as_str()), s.audio_source.as_deref()].iter().flatten().any(|u| {
-                let u = u.to_ascii_lowercase();
-                u.contains(".m3u8") || u.contains("/hls")
-            }),
+            bursty: [Some(s.source.as_str()), s.audio_source.as_deref()].iter().flatten().any(|u| is_segmented_url(u)),
             teletext: s.teletext.as_ref().filter(|_| has_teletext(s)).map(|d| {
                 let label = s.teletext_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| s.name.clone());
                 (std::path::PathBuf::from(d), es_pid + 0x0e, label)
@@ -751,4 +772,19 @@ fn slides_playlist(dir: &str, secs: u32, sid: u16) -> Result<String> {
     let path = std::env::temp_dir().join(format!("dvbt-tx-slides-{sid}.ffconcat"));
     std::fs::write(&path, s)?;
     Ok(path.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_ts_links() {
+        for u in ["http://tvh:9981/stream/channel/abc123?profile=pass", "http://h:8080/live/u/p/123.ts", "https://h/play/42"] {
+            assert!(is_live_ts_url(u), "{u}");
+        }
+        for u in ["http://129.151.86.129:4500/bbcone.mpd", "https://h/x/index.m3u8", "http://h/hls/ch1", "http://h/dash/ch1", "http://h/film.mp4", "rtmp://h/live", "test", "C:/x.ts"] {
+            assert!(!is_live_ts_url(u), "{u}");
+        }
+        assert!(is_segmented_url("http://129.151.86.129:4500/bbcone.mpd"));
+    }
 }

@@ -3,7 +3,7 @@
 A DVB-T multiplexer and modulator for the HackRF One, written in Rust. No GNU Radio.
 
 ```
-TVHeadend / HLS / RTMP / files / slides ──ffmpeg──► CBR remux + DVB SI ──► DVB-T modulator ──► HackRF
+TVHeadend / HLS / DASH (.mpd) / RTMP / files / slides ──ffmpeg──► CBR remux + DVB SI ──► DVB-T modulator ──► HackRF
                                          (one per      (PAT/SDT/NIT/TDT,      (EN 300 744,       (libhackrf,
                                           channel)      LCNs, PCR restamp)     2k/8k, all rates)  loaded at runtime)
 ```
@@ -22,7 +22,7 @@ TVHeadend / HLS / RTMP / files / slides ──ffmpeg──► CBR remux + DVB SI
 1. Download/unzip `dvbt-tx-windows.zip` (build it with `tools/package-windows.sh`). It contains `dvbt-tx.exe`, `ffmpeg.exe` (FFmpeg 7.1.1 + x264), `hackrf.dll`, `libusb-1.0.dll` and `libwinpthread-1.dll`, all built from official source releases by `tools/build-windows-deps.sh` / `tools/build-windows-ffmpeg.sh`; licences in `licenses/`.
 2. ffmpeg lookup order: `DVBT_FFMPEG`, then `ffmpeg.exe` next to `dvbt-tx.exe`, then PATH. If the ffmpeg found has no libx264, channels are encoded as MPEG-2 instead (every DVB-T tuner decodes it).
 3. **Double-click `dvbt-tx.exe`**: the window opens with the line-up from `channels.toml` next to it.
-   - Edit channels (TVHeadend link, HLS, RTMP, file, test pattern, radio + slideshow folder), channel numbers and bitrates.
+   - Edit channels (TVHeadend link, HLS, DASH .mpd, RTMP, file, test pattern, radio + slideshow folder), channel numbers and bitrates.
    - Pick the UHF channel, modulation and HackRF gain on the left; the bar shows how full the multiplex is.
    - Per channel: video codec (H.264 / MPEG-2), resolution, 25/50 fps, 16:9 / 4:3, audio codec (MP2 / AAC / AC-3), x264 speed, keyframe interval.
    - **Check HackRF**, then **Start transmitting**. Per-channel status and the log show underneath.
@@ -41,7 +41,7 @@ See `examples/channels.toml`. Per service:
 
 | key | meaning |
 |---|---|
-| `source` | Any of:<br>• `test`<br>• a TVHeadend URL (`http://host:9981/stream/channel/<uuid>?profile=pass`)<br>• `https://…m3u8`<br>• `rtmp://…`<br>• a local file (looped) |
+| `source` | Any of:<br>• `test`<br>• a TVHeadend URL (`http://host:9981/stream/channel/<uuid>?profile=pass`)<br>• `https://…m3u8`<br>• `http(s)://…mpd` (MPEG-DASH; the bundled ffmpeg includes it, your own ffmpeg needs libxml2)<br>• `rtmp://…`<br>• a local file (looped) |
 | `kind` | `tv` (H.264 720×576 16:9), `hd` (H.264 1080p25) or `radio` |
 | `slides` | Folder of jpg/png. The radio becomes a slideshow channel with the audio from `source` (or `audio_source`). |
 | `video_codec` | `h264`, `mpeg2`, `hevc` (DVB-T2-era tuners only) or `copy`. Default: H.264 if available. `copy` passes the source's video through untouched, which costs almost no CPU and suits TVHeadend channels; `video_kbps` is then the space reserved for it. |
