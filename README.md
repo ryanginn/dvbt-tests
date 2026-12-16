@@ -19,12 +19,14 @@ TVHeadend / HLS / RTMP / files / slides ──ffmpeg──► CBR remux + DVB SI
 
 ## Windows quick start
 
-1. Download/unzip `dvbt-tx-windows.zip` (build it with `tools/package-windows.sh`). It contains `dvbt-tx.exe`, `hackrf.dll`, `libusb-1.0.dll` and `libwinpthread-1.dll` (built from the official source releases by `tools/build-windows-deps.sh`; licences in `licenses/`).
-2. `ffmpeg.exe` on PATH (or set `DVBT_FFMPEG=C:\path\to\ffmpeg.exe`).
+1. Download/unzip `dvbt-tx-windows.zip` (build it with `tools/package-windows.sh`). It contains `dvbt-tx.exe`, `ffmpeg.exe` (FFmpeg 7.1.1 + x264), `hackrf.dll`, `libusb-1.0.dll` and `libwinpthread-1.dll`, all built from official source releases by `tools/build-windows-deps.sh` / `tools/build-windows-ffmpeg.sh`; licences in `licenses/`.
+2. ffmpeg lookup order: `DVBT_FFMPEG`, then `ffmpeg.exe` next to `dvbt-tx.exe`, then PATH. If the ffmpeg found has no libx264, channels are encoded as MPEG-2 instead (every DVB-T tuner decodes it).
 3. **Double-click `dvbt-tx.exe`**: the window opens with the line-up from `channels.toml` next to it.
    - Edit channels (TVHeadend link, HLS, RTMP, file, test pattern, radio + slideshow folder), channel numbers and bitrates.
    - Pick the UHF channel, modulation and HackRF gain on the left; the bar shows how full the multiplex is.
+   - Per channel: video codec (H.264 / MPEG-2), resolution, 25/50 fps, 16:9 / 4:3, audio codec (MP2 / AAC / AC-3), x264 speed, keyframe interval.
    - **Check HackRF**, then **Start transmitting**. Per-channel status and the log show underneath.
+   - **While on air** you can keep editing and press **Apply changes to air**: only channels whose encoding changed restart, renames and channel numbers update instantly (new table versions), frequency and gain retune live, and a modulation change restarts the transmitter for a moment.
    - **Record 30 s test .ts…** builds the multiplex without transmitting, to check channels in VLC.
    - If the HackRF isn't found, install the WinUSB driver for "HackRF One" with Zadig.
 4. **Use coax, not an antenna**: HackRF TX → 20–30 dB attenuator → Xbox tuner aerial input. On-air use of UHF TV channels needs a ComReg licence.
@@ -42,8 +44,10 @@ See `examples/channels.toml`. Per service:
 | `source` | Any of:<br>• `test`<br>• a TVHeadend URL (`http://host:9981/stream/channel/<uuid>?profile=pass`)<br>• `https://…m3u8`<br>• `rtmp://…`<br>• a local file (looped) |
 | `kind` | `tv` (H.264 720×576 16:9), `hd` (H.264 1080p25) or `radio` |
 | `slides` | Folder of jpg/png. The radio becomes a slideshow channel with the audio from `source` (or `audio_source`). |
+| `video_codec`, `resolution`, `fps`, `aspect` | `h264`/`mpeg2` (default: H.264 if available), `"1280x720"` etc., `25`/`50`, `"16:9"`/`"4:3"` |
+| `audio_codec`, `x264_preset`, `gop` | `mp2`/`aac`/`ac3`, `ultrafast`…`medium`, keyframe interval in frames |
 | `video_kbps` / `audio_kbps` | Fixed rates. Leave `video_kbps` out to share the spare capacity automatically. |
-| `lcn`, `service_id` | Channel number shown on the TV, and the DVB service id |
+| `lcn`, `service_id` | Channel number shown on the TV, and the DVB service id (default `0x100 + lcn`; PIDs follow it) |
 
 Transmitter settings:
 

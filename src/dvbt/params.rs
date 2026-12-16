@@ -39,7 +39,7 @@ pub enum Bandwidth {
     Mhz8,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Params {
     pub mode: Mode,
     pub constellation: Constellation,

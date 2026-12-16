@@ -121,6 +121,55 @@ pub struct Service {
     /// extra ffmpeg args placed before -i
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_args: Vec<String>,
+    /// "auto" (H.264 if ffmpeg has libx264, else MPEG-2), "h264" or "mpeg2"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_codec: Option<String>,
+    /// WIDTHxHEIGHT, e.g. "720x576", "1280x720", "1920x1080" (default: by kind)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    /// frames per second: 25 (default) or 50
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    /// display aspect "16:9" (default) or "4:3"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect: Option<String>,
+    /// "mp2" (default), "aac" or "ac3"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<String>,
+    /// x264 speed preset: ultrafast, superfast, veryfast (default), faster, fast, medium
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x264_preset: Option<String>,
+    /// keyframe interval in frames (default: 2 s for H.264, 12 for MPEG-2)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gop: Option<u32>,
+}
+
+pub const RESOLUTIONS: [&str; 6] = ["720x576", "544x576", "1024x576", "1280x720", "1440x1080", "1920x1080"];
+pub const AUDIO_CODECS: [&str; 3] = ["mp2", "aac", "ac3"];
+pub const X264_PRESETS: [&str; 6] = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"];
+
+impl Service {
+    /// (width, height) of the encoded picture.
+    pub fn picture_size(&self) -> Result<(u32, u32)> {
+        match self.resolution.as_deref() {
+            None | Some("") | Some("auto") => Ok(if self.kind == Kind::Hd { (1920, 1080) } else { (720, 576) }),
+            Some(r) => {
+                let (w, h) = r.split_once(['x', 'X']).with_context(|| format!("{}: resolution must look like 1280x720", self.name))?;
+                let (w, h): (u32, u32) = (w.trim().parse()?, h.trim().parse()?);
+                if w < 64 || h < 64 || w > 4096 || h > 2304 || w % 2 == 1 || h % 2 == 1 {
+                    bail!("{}: unsupported resolution {r}", self.name);
+                }
+                Ok((w, h))
+            }
+        }
+    }
+    pub fn audio_codec_name(&self) -> &str {
+        match self.audio_codec.as_deref() {
+            Some("aac") => "aac",
+            Some("ac3") => "ac3",
+            _ => "mp2",
+        }
+    }
 }
 fn d_kind() -> Kind { Kind::Tv }
 fn d_slide_secs() -> u32 { 8 }
@@ -172,6 +221,15 @@ video_kbps = 2500
     }
 }
 
+/// Video encoder used for the channels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    /// H.264 via libx264 (best quality per bit)
+    H264,
+    /// MPEG-2 (built into every ffmpeg; every DVB-T tuner decodes it)
+    Mpeg2,
+}
+
 /// A fully planned service: ids, pids, bitrates, ffmpeg arguments.
 #[derive(Debug, Clone)]
 pub struct Planned {
@@ -193,13 +251,13 @@ fn is_local(src: &str) -> bool {
 
 /// Bitrate plan only (no side effects): used by the GUI on every frame.
 pub fn plan_rates(cfg: &Config, payload_bps: f64) -> Result<Vec<Planned>> {
-    plan_inner(cfg, payload_bps, None, false)
+    plan_inner(cfg, payload_bps, None, false, VideoCodec::H264)
 }
 
 /// Full plan including ffmpeg arguments. Relative paths in sources/slides are
 /// resolved against `base_dir` (the folder of the config file).
-pub fn plan(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>) -> Result<Vec<Planned>> {
-    plan_inner(cfg, payload_bps, base_dir, true)
+pub fn plan(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, codec: VideoCodec) -> Result<Vec<Planned>> {
+    plan_inner(cfg, payload_bps, base_dir, true, codec)
 }
 
 fn resolve(base: Option<&Path>, p: &str) -> String {
@@ -209,7 +267,7 @@ fn resolve(base: Option<&Path>, p: &str) -> String {
     }
 }
 
-fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_args: bool) -> Result<Vec<Planned>> {
+fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_args: bool, codec: VideoCodec) -> Result<Vec<Planned>> {
     // budget: payload minus SI allowance, minus 2% safety
     let budget = payload_bps * 0.98 - 60_000.0;
     let fixed: f64 = cfg
@@ -251,12 +309,32 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         let mux_bps = (((vk + ak) as f64 * 1000.0 * overhead + per_service_fixed) / 1000.0).ceil() as u32 * 1000;
         total += mux_bps as f64;
         let service_id = service_id_for(s, i);
-        let pmt_pid = 0x1000 + i as u16;
-        let es_pid = 0x100 + 0x20 * i as u16;
-        let service_type = match (s.kind, slideshow) {
-            (Kind::Radio, false) => 0x02,
-            (Kind::Hd, _) => 0x19,
-            _ => 0x16,
+        // PIDs follow the service id, so adding/removing/reordering channels never moves a running one
+        let slot = service_id as usize % 224;
+        let pmt_pid = 0x1000 + slot as u16;
+        let es_pid = 0x100 + 0x10 * slot as u16;
+        if let Some(o) = out.iter().find(|o: &&Planned| o.service_id == service_id) {
+            bail!("{} and {} have the same service id 0x{service_id:04x} (channel numbers must differ)", o.name, s.name);
+        }
+        if let Some(o) = out.iter().find(|o: &&Planned| o.pmt_pid == pmt_pid) {
+            bail!("{} and {} would share PIDs; give one of them a different service id", o.name, s.name);
+        }
+        let vcodec = match s.video_codec.as_deref() {
+            Some("h264") if codec == VideoCodec::Mpeg2 => {
+                bail!("{}: H.264 needs an ffmpeg with libx264 (use the ffmpeg.exe bundled with dvbt-tx), or pick MPEG-2", s.name)
+            }
+            Some("h264") => VideoCodec::H264,
+            Some("mpeg2") => VideoCodec::Mpeg2,
+            _ => codec,
+        };
+        let (w, h) = s.picture_size()?;
+        let hd = h > 576;
+        let service_type = match (has_video, vcodec, hd) {
+            (false, _, _) => if s.audio_codec_name() == "mp2" { 0x02 } else { 0x0a },
+            (true, VideoCodec::H264, true) => 0x19,
+            (true, VideoCodec::H264, false) => 0x16,
+            (true, VideoCodec::Mpeg2, true) => 0x11,
+            (true, VideoCodec::Mpeg2, false) => 0x01,
         };
 
         let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into(), "-nostdin".into()];
@@ -268,7 +346,10 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             s
         };
         let push = |a: &mut Vec<String>, xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
-        let (w, h) = if s.kind == Kind::Hd { (1920, 1080) } else { (720, 576) };
+        let fps = match s.fps {
+            Some(50) => 50,
+            _ => 25,
+        };
         let mut audio_input = 0;
         let sine = format!("sine=frequency={}:sample_rate=48000", 440 + 110 * i);
         if let Some(dir) = &s.slides {
@@ -282,7 +363,7 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             }
             audio_input = 1;
         } else if s.source == "test" {
-            push(&mut a, &["-re", "-f", "lavfi", "-i", &format!("testsrc2=size={w}x{h}:rate=25")]);
+            push(&mut a, &["-re", "-f", "lavfi", "-i", &format!("testsrc2=size={w}x{h}:rate={fps}")]);
             push(&mut a, &["-re", "-f", "lavfi", "-i", &sine]);
             audio_input = 1;
         } else {
@@ -294,28 +375,47 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         }
         if has_video {
             push(&mut a, &["-map", "0:v:0"]);
-            // normalise to square pixels, fit into the 16:9 display raster, then (SD) squeeze to 720x576 anamorphic
-            let (dw, dh) = if s.kind == Kind::Hd { (1920, 1080) } else { (1024, 576) };
+            // normalise to square pixels, fit into the display raster (16:9 or 4:3), then scale to
+            // the coded size; the sample aspect ratio makes non-square sizes (720x576 etc.) display right
+            let (aw, ah) = if s.aspect.as_deref() == Some("4:3") { (4u32, 3u32) } else { (16, 9) };
+            let dh = h;
+            let dw = ((h * aw / ah) + 1) & !1;
+            let (sn, sd) = {
+                let (n, d) = (aw * h, ah * w);
+                let g = gcd(n, d);
+                (n / g, d / g)
+            };
             let vf = format!(
-                "bwdif=deint=interlaced,scale='trunc(iw*sar/2)*2':ih,setsar=1,scale={dw}:{dh}:force_original_aspect_ratio=decrease,pad={dw}:{dh}:(ow-iw)/2:(oh-ih)/2,scale={w}:{h},setsar={sar},fps=25,format=yuv420p",
-                sar = if s.kind == Kind::Hd { "1" } else { "64/45" }
+                "bwdif=deint=interlaced,scale='trunc(iw*sar/2)*2':ih,setsar=1,scale={dw}:{dh}:force_original_aspect_ratio=decrease,pad={dw}:{dh}:(ow-iw)/2:(oh-ih)/2,scale={w}:{h},setsar={sn}/{sd},fps={fps},format=yuv420p"
             );
             let vb = format!("{vk}k");
-            push(&mut a, &["-vf", &vf, "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-level:v", if s.kind == Kind::Hd { "4.0" } else { "3.0" }]);
-            push(&mut a, &["-b:v", &vb, "-minrate", &vb, "-maxrate", &vb, "-bufsize", &format!("{}k", vk)]);
-            push(&mut a, &["-x264-params", "nal-hrd=cbr:force-cfr=1", "-g", "50", "-bf", "2"]);
-            if s.kind != Kind::Hd {
-                push(&mut a, &["-aspect", "16:9"]);
+            push(&mut a, &["-vf", &vf]);
+            match vcodec {
+                VideoCodec::H264 => {
+                    let level = if h > 720 || fps > 25 && h > 576 { "4.0" } else if h > 576 || fps > 25 { "3.2" } else { "3.0" };
+                    let preset = s.x264_preset.as_deref().filter(|p| X264_PRESETS.contains(p)).unwrap_or("veryfast");
+                    let gop = s.gop.unwrap_or(2 * fps).to_string();
+                    push(&mut a, &["-c:v", "libx264", "-preset", preset, "-profile:v", "high", "-level:v", level]);
+                    push(&mut a, &["-b:v", &vb, "-minrate", &vb, "-maxrate", &vb, "-bufsize", &format!("{}k", vk)]);
+                    push(&mut a, &["-x264-params", "nal-hrd=cbr:force-cfr=1", "-g", &gop, "-bf", "2"]);
+                }
+                VideoCodec::Mpeg2 => {
+                    // VBV limits: MP@ML 1835008 bit, MP@HL 9781248 bit
+                    let vbv = vk.min(if hd { 9552 } else { 1792 });
+                    let gop = s.gop.unwrap_or(12).to_string();
+                    push(&mut a, &["-c:v", "mpeg2video", "-b:v", &vb, "-minrate", &vb, "-maxrate", &vb, "-bufsize", &format!("{vbv}k")]);
+                    push(&mut a, &["-g", &gop, "-bf", "2", "-qmin", "2", "-mpv_flags", "+strict_gop"]);
+                }
             }
+            push(&mut a, &["-aspect", if aw == 4 { "4:3" } else { "16:9" }]);
         }
         push(&mut a, &["-map", &format!("{audio_input}:a:{}", s.audio_track)]);
-        push(&mut a, &["-c:a", "mp2", "-b:a", &format!("{ak}k"), "-ar", "48000", "-ac", "2"]);
+        push(&mut a, &["-c:a", s.audio_codec_name(), "-b:a", &format!("{ak}k"), "-ar", "48000", "-ac", "2"]);
         push(&mut a, &["-f", "mpegts", "-muxrate", &mux_bps.to_string()]);
         push(&mut a, &["-mpegts_service_id", &service_id.to_string()]);
         push(&mut a, &["-mpegts_pmt_start_pid", &pmt_pid.to_string(), "-mpegts_start_pid", &es_pid.to_string()]);
         push(&mut a, &["-mpegts_transport_stream_id", &cfg.network.transport_stream_id.to_string()]);
         push(&mut a, &["-mpegts_original_network_id", &cfg.network.original_network_id.to_string()]);
-        push(&mut a, &["-metadata", &format!("service_name={}", s.name), "-metadata", &format!("service_provider={}", cfg.network.provider)]);
         push(&mut a, &["-pcr_period", "30", "-max_muxing_queue_size", "4096", "pipe:1"]);
 
         out.push(Planned {
@@ -362,8 +462,13 @@ fn add_input(a: &mut Vec<String>, s: &Service, src: &str) {
     a.push(src.to_string());
 }
 
-fn service_id_for(s: &Service, i: usize) -> u16 {
-    s.service_id.unwrap_or(0x100 + i as u16 + 1)
+fn service_id_for(s: &Service, _i: usize) -> u16 {
+    // default follows the channel number, so it stays put when channels are added or reordered
+    s.service_id.unwrap_or(0x100 + s.lcn)
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// Writes an ffconcat playlist cycling through the images in `dir` (works on Windows,

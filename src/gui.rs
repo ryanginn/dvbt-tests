@@ -3,7 +3,9 @@
 use dvbt_tx::dvbt::params::Params;
 use dvbt_tx::engine::{Engine, RunOptions, Target};
 use dvbt_tx::hackrf::HackRf;
-use dvbt_tx::mux::config::{self, Config, Kind, Service};
+use dvbt_tx::mux::config::{self, Config, Kind, Service, AUDIO_CODECS, RESOLUTIONS, X264_PRESETS};
+use dvbt_tx::mux::FfmpegInfo;
+use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 
@@ -33,6 +35,17 @@ struct App {
     hackrf_info: Option<(bool, String)>,
     message: Option<(bool, String)>,
     log_seen: u64,
+    /// line-up as last sent to the running engine (to enable "Apply changes")
+    applied: String,
+    ffmpeg: Arc<Mutex<Option<Result<FfmpegInfo, String>>>>,
+}
+
+fn probe_ffmpeg_bg(slot: Arc<Mutex<Option<Result<FfmpegInfo, String>>>>) {
+    *slot.lock().unwrap() = None;
+    std::thread::spawn(move || {
+        let r = dvbt_tx::mux::probe_ffmpeg().map_err(|e| format!("{e:#}"));
+        *slot.lock().unwrap() = Some(r);
+    });
 }
 
 fn exe_dir() -> Option<PathBuf> {
@@ -56,7 +69,10 @@ impl App {
             hackrf_info: None,
             message: None,
             log_seen: 0,
+            applied: String::new(),
+            ffmpeg: Arc::new(Mutex::new(None)),
         };
+        probe_ffmpeg_bg(app.ffmpeg.clone());
         for c in candidates {
             if c.exists() {
                 app.load(c);
@@ -111,6 +127,7 @@ impl App {
 
     fn start(&mut self, target: Target, seconds: Option<f64>) {
         self.engine = Some(Engine::start(self.cfg.clone(), target, RunOptions { seconds, base_dir: self.base_dir() }));
+        self.applied = toml::to_string(&self.cfg).unwrap_or_default();
         self.message = None;
     }
 }
@@ -183,13 +200,13 @@ impl eframe::App for App {
         // ---------------- left: transmitter
         egui::Panel::left("left").resizable(true).default_size(330.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_enabled_ui(!running, |ui| self.transmitter_ui(ui));
+                self.transmitter_ui(ui);
             });
         });
 
         // ---------------- centre: channels
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_enabled_ui(!running, |ui| self.channels_ui(ui));
+            egui::ScrollArea::vertical().id_salt("centre").show(ui, |ui| self.channels_ui(ui));
         });
     }
 
@@ -282,6 +299,33 @@ impl App {
         }
         if let Some((ok, s)) = &self.hackrf_info {
             ui.colored_label(if *ok { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED }, s);
+        }
+
+        ui.add_space(10.0);
+        ui.heading("ffmpeg");
+        let ff = self.ffmpeg.lock().unwrap().clone();
+        match ff {
+            None => {
+                ui.label("checking…");
+            }
+            Some(Ok(info)) => {
+                ui.label(RichText::new(&info.path).small());
+                ui.label(format!("version {}", info.version));
+                if info.has_x264 {
+                    ui.colored_label(Color32::LIGHT_GREEN, "H.264 (x264) available");
+                } else {
+                    ui.colored_label(Color32::from_rgb(230, 160, 40), "No libx264: channels use MPEG-2. Put the bundled ffmpeg.exe next to dvbt-tx.exe for H.264.");
+                }
+                if !info.has_https {
+                    ui.colored_label(Color32::from_rgb(230, 160, 40), "No https support (HLS/https sources won't work)");
+                }
+            }
+            Some(Err(e)) => {
+                ui.colored_label(Color32::LIGHT_RED, e);
+            }
+        }
+        if ui.button("Check again").clicked() {
+            probe_ffmpeg_bg(self.ffmpeg.clone());
         }
 
         ui.add_space(10.0);
@@ -419,6 +463,19 @@ impl App {
                     if let Some(e) = &self.engine {
                         e.request_stop();
                     }
+                }
+                let now = toml::to_string(&self.cfg).unwrap_or_default();
+                let pending = now != self.applied;
+                let b = egui::Button::new(RichText::new("Apply changes to air").size(16.0)).fill(if pending { Color32::from_rgb(40, 90, 160) } else { Color32::TRANSPARENT });
+                if ui
+                    .add_enabled(pending, b)
+                    .on_hover_text("Channel changes restart only that channel's encoder. Frequency/gain change instantly. Modulation changes restart the transmitter for a moment.")
+                    .clicked()
+                {
+                    if let Some(e) = &self.engine {
+                        e.update(self.cfg.clone());
+                    }
+                    self.applied = now;
                 }
             } else {
                 let b = egui::Button::new(RichText::new("Start transmitting").size(18.0).color(Color32::WHITE)).fill(Color32::from_rgb(30, 130, 60));
@@ -566,8 +623,7 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
             }
         }
 
-        let has_video = s.kind != Kind::Radio || s.slides.is_some();
-        if has_video {
+        if s.kind != Kind::Radio || s.slides.is_some() {
             ui.label("Video bitrate");
             ui.horizontal(|ui| {
                 let mut auto = s.video_kbps.is_none();
@@ -588,6 +644,116 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
             }
         });
         ui.end_row();
+    });
+    let has_video = s.kind != Kind::Radio || s.slides.is_some();
+    egui::CollapsingHeader::new("Encoding (codec, resolution, frame rate…)").id_salt("enc").default_open(true).show(ui, |ui| {
+        egui::Grid::new("enc_g").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            if has_video {
+                ui.label("Video codec");
+                ui.horizontal(|ui| {
+                    let cur = s.video_codec.clone().unwrap_or_else(|| "auto".into());
+                    for (v, label) in [("auto", "Auto"), ("h264", "H.264"), ("mpeg2", "MPEG-2")] {
+                        if ui.selectable_label(cur == v, label).on_hover_text(match v {
+                            "auto" => "H.264 if ffmpeg has x264, otherwise MPEG-2",
+                            "h264" => "Best quality per bit (needs x264)",
+                            _ => "Works with any ffmpeg and every DVB-T tuner",
+                        }).clicked() {
+                            s.video_codec = if v == "auto" { None } else { Some(v.into()) };
+                            ch = true;
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Resolution");
+                ui.horizontal(|ui| {
+                    let auto = if s.kind == Kind::Hd { "auto (1920x1080)" } else { "auto (720x576)" };
+                    let cur = s.resolution.clone().unwrap_or_default();
+                    egui::ComboBox::new("res", "").selected_text(if cur.is_empty() { auto.to_string() } else { cur.clone() }).width(150.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(cur.is_empty(), auto).clicked() {
+                            s.resolution = None;
+                            ch = true;
+                        }
+                        for r in RESOLUTIONS {
+                            if ui.selectable_label(cur == r, r).clicked() {
+                                s.resolution = Some(r.into());
+                                ch = true;
+                            }
+                        }
+                    });
+                    let mut text = cur.clone();
+                    if ui.add(egui::TextEdit::singleline(&mut text).desired_width(90.0).hint_text("custom WxH")).changed() {
+                        s.resolution = if text.trim().is_empty() { None } else { Some(text.trim().to_string()) };
+                        ch = true;
+                    }
+                });
+                ui.end_row();
+                ui.label("Frame rate");
+                ui.horizontal(|ui| {
+                    let cur = s.fps.unwrap_or(25);
+                    for f in [25, 50] {
+                        if ui.selectable_label(cur == f, format!("{f} fps")).clicked() {
+                            s.fps = if f == 25 { None } else { Some(f) };
+                            ch = true;
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Aspect ratio");
+                ui.horizontal(|ui| {
+                    let cur = s.aspect.clone().unwrap_or_else(|| "16:9".into());
+                    for a in ["16:9", "4:3"] {
+                        if ui.selectable_label(cur == a, a).clicked() {
+                            s.aspect = if a == "16:9" { None } else { Some(a.into()) };
+                            ch = true;
+                        }
+                    }
+                });
+                ui.end_row();
+                if s.video_codec.as_deref() != Some("mpeg2") {
+                    ui.label("x264 speed");
+                    let cur = s.x264_preset.clone().unwrap_or_else(|| "veryfast".into());
+                    egui::ComboBox::new("preset", "").selected_text(cur.clone()).show_ui(ui, |ui| {
+                        for p in X264_PRESETS {
+                            if ui.selectable_label(cur == p, p).clicked() {
+                                s.x264_preset = if p == "veryfast" { None } else { Some(p.into()) };
+                                ch = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Faster = less CPU, slightly worse picture");
+                    ui.end_row();
+                }
+                ui.label("Keyframe interval");
+                ui.horizontal(|ui| {
+                    let mut auto = s.gop.is_none();
+                    if ui.checkbox(&mut auto, "auto").changed() {
+                        s.gop = if auto { None } else { Some(50) };
+                        ch = true;
+                    }
+                    if let Some(g) = s.gop.as_mut() {
+                        ch |= ui.add(egui::DragValue::new(g).range(1..=500).suffix(" frames")).changed();
+                    }
+                });
+                ui.end_row();
+            }
+            ui.label("Audio codec");
+            ui.horizontal(|ui| {
+                let cur = s.audio_codec_name().to_string();
+                for a in AUDIO_CODECS {
+                    let label = match a {
+                        "mp2" => "MP2",
+                        "aac" => "AAC",
+                        _ => "AC-3",
+                    };
+                    if ui.selectable_label(cur == a, label).clicked() {
+                        s.audio_codec = if a == "mp2" { None } else { Some(a.into()) };
+                        ch = true;
+                    }
+                }
+            });
+            ui.end_row();
+        });
     });
     egui::CollapsingHeader::new("Advanced").id_salt("adv").show(ui, |ui| {
         egui::Grid::new("adv_g").num_columns(2).show(ui, |ui| {

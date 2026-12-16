@@ -199,7 +199,9 @@ fn run_engine(config: &PathBuf, target: Target, seconds: Option<f64>, stop: Arc<
 fn cmd_plan(config: &PathBuf) -> Result<()> {
     let cfg = Config::load(config)?;
     let p = cfg.params()?;
-    let planned = mux::config::plan(&cfg, p.ts_bitrate(), base_dir(config).as_deref())?;
+    let ff = mux::probe_ffmpeg()?;
+    println!("ffmpeg: {}", ff.summary());
+    let planned = mux::config::plan(&cfg, p.ts_bitrate(), base_dir(config).as_deref(), ff.codec())?;
     println!(
         "Multiplex: {} {} {} GI {} on {:.3} MHz ({} MHz) -> {:.3} Mbit/s payload",
         cfg.transmitter.mode,
@@ -220,7 +222,7 @@ fn cmd_plan(config: &PathBuf) -> Result<()> {
     }
     println!("  total {:.3} Mb/s of {:.3} ({:.0}% used)", total as f64 / 1e6, p.ts_bitrate() / 1e6, total as f64 / p.ts_bitrate() * 100.0);
     for s in &planned {
-        println!("\n# {}\n{} {}", s.name, mux::ffmpeg_bin(), s.ffmpeg_args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
+        println!("\n# {}\n{} {}", s.name, ff.path, s.ffmpeg_args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
     }
     Ok(())
 }

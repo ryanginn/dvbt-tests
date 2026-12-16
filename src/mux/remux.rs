@@ -70,6 +70,7 @@ pub fn read_ts_into<R: Read>(mut r: R, q: &SharedQueue, generation: u32) {
 }
 
 struct InputState {
+    sid: u16,
     q: SharedQueue,
     rate: f64,
     /// output time (s) at which input index 0 is due; None = (re)buffering
@@ -109,8 +110,28 @@ impl Remux {
         Remux { info, inputs: Vec::new(), si, pending: VecDeque::new(), rate, n: 0, prebuffer: 0.8, stats_nulls: 0, log: true }
     }
 
-    pub fn add_input(&mut self, name: &str, q: SharedQueue, rate_bps: f64) {
-        self.inputs.push(InputState { q, rate: rate_bps, anchor: None, generation: u32::MAX, name: name.to_string() });
+    pub fn add_input(&mut self, sid: u16, name: &str, q: SharedQueue, rate_bps: f64) {
+        self.inputs.push(InputState { sid, q, rate: rate_bps, anchor: None, generation: u32::MAX, name: name.to_string() });
+    }
+
+    pub fn remove_input(&mut self, sid: u16) {
+        self.inputs.retain(|i| i.sid != sid);
+    }
+
+    /// Replace the line-up tables (PAT/SDT/NIT) and send them straight away.
+    pub fn set_info(&mut self, info: MuxInfo) {
+        for inp in self.inputs.iter_mut() {
+            if let Some(s) = info.services.iter().find(|s| s.service_id == inp.sid) {
+                inp.name = s.name.clone();
+            }
+        }
+        self.info = info;
+        let t = self.t_now();
+        for s in self.si.iter_mut() {
+            if s.kind < 3 {
+                s.next = t;
+            }
+        }
     }
 
     /// (name, state, seconds buffered) for every input.

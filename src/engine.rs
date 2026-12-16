@@ -45,6 +45,7 @@ pub struct Status {
 pub struct Engine {
     pub stop: Arc<AtomicBool>,
     pub status: Arc<Mutex<Status>>,
+    updates: Mutex<std::sync::mpsc::Sender<Config>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -59,15 +60,34 @@ impl Engine {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(Status { running: true, ..Default::default() }));
         let (s2, st2) = (stop.clone(), status.clone());
+        let (utx, urx) = std::sync::mpsc::channel::<Config>();
         let thread = std::thread::spawn(move || {
-            if let Err(e) = run(&cfg, &target, &opts, &s2, &st2) {
-                logln!("[error] {e:#}");
-                st2.lock().unwrap().error = Some(format!("{e:#}"));
+            let mut cfg = cfg;
+            loop {
+                match run(&cfg, &target, &opts, &s2, &st2, &urx) {
+                    Ok(Some(next)) => {
+                        logln!("[run] transmission settings changed: restarting");
+                        cfg = next;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        logln!("[error] {e:#}");
+                        st2.lock().unwrap().error = Some(format!("{e:#}"));
+                    }
+                }
+                break;
             }
             s2.store(true, Ordering::Relaxed);
             st2.lock().unwrap().running = false;
         });
-        Engine { stop, status, thread: Some(thread) }
+        Engine { stop, status, updates: Mutex::new(utx), thread: Some(thread) }
+    }
+
+    /// Apply a changed line-up / settings while running. Channel changes restart only the
+    /// affected encoders; frequency and gain retune live; modulation changes restart briefly.
+    pub fn update(&self, cfg: Config) {
+        let _ = self.updates.lock().unwrap().send(cfg);
     }
 
     pub fn request_stop(&self) {
@@ -134,7 +154,8 @@ impl Rf {
 
 enum Sink {
     File(Box<dyn Write + Send>, Pacer, bool),
-    Hackrf(HackRf, std::sync::mpsc::SyncSender<Vec<u8>>),
+    /// device, config, sender once streaming, chunks queued before streaming starts
+    Hackrf(HackRf, TxConfig, Option<std::sync::mpsc::SyncSender<Vec<u8>>>, Vec<Vec<u8>>),
 }
 
 /// Turns TS packets into IQ and delivers them to the HackRF or a file.
@@ -161,14 +182,14 @@ impl Transmit {
         let sink = match iq_out {
             Some(path) => Sink::File(open_out(&path)?, Pacer { start: Instant::now() }, pace),
             None => {
-                let mut h = HackRf::open(serial.as_deref())?;
+                let h = HackRf::open(serial.as_deref())?;
                 let bb = match p.bandwidth.mhz() {
                     8 => 8_000_000,
                     7 => 7_000_000,
                     _ => 6_000_000,
                 };
                 let desc = h.describe();
-                let tx = h.start_tx(&TxConfig { freq_hz: rf.freq_hz, sample_rate: sr, txvga_db: rf.tx_gain_db, amp: rf.amp, baseband_filter_hz: bb })?;
+                let txc = TxConfig { freq_hz: rf.freq_hz, sample_rate: sr, txvga_db: rf.tx_gain_db, amp: rf.amp, baseband_filter_hz: bb };
                 logln!(
                     "[tx] {desc}: {:.3} MHz, {:.6} Msps, TX VGA {} dB, amp {}",
                     rf.freq_hz as f64 / 1e6,
@@ -176,7 +197,7 @@ impl Transmit {
                     rf.tx_gain_db,
                     if rf.amp { "ON" } else { "off" }
                 );
-                Sink::Hackrf(h, tx)
+                Sink::Hackrf(h, txc, None, Vec::new())
             }
         };
         Ok(Transmit {
@@ -224,11 +245,27 @@ impl Transmit {
                 }
                 self.bytes.clear();
             }
-            Sink::Hackrf(h, tx) => {
-                if !h.is_streaming() {
-                    bail!("HackRF stopped streaming (unplugged?)");
+            Sink::Hackrf(h, txc, tx, pending) => {
+                let chunk = std::mem::take(&mut self.bytes);
+                match tx {
+                    None => {
+                        // pre-fill ~0.5 s before streaming so the HackRF never starts starved
+                        pending.push(chunk);
+                        if self.samples as f64 / self.sample_rate >= 0.5 {
+                            let s = h.start_tx(txc)?;
+                            for c in pending.drain(..) {
+                                s.send(c).map_err(|_| anyhow::anyhow!("HackRF gone"))?;
+                            }
+                            *tx = Some(s);
+                        }
+                    }
+                    Some(s) => {
+                        if !h.is_streaming() {
+                            bail!("HackRF stopped streaming (unplugged?)");
+                        }
+                        s.send(chunk).map_err(|_| anyhow::anyhow!("HackRF gone"))?;
+                    }
                 }
-                tx.send(std::mem::take(&mut self.bytes)).map_err(|_| anyhow::anyhow!("HackRF gone"))?;
             }
         }
         Ok(())
@@ -240,9 +277,18 @@ impl Transmit {
     pub fn clipped_pct(&self) -> f64 {
         self.clipped as f64 / (self.samples.max(1) * 2) as f64 * 100.0
     }
+    pub fn retune(&self, rf: &Rf) -> Result<()> {
+        if let Sink::Hackrf(h, txc, ..) = &self.sink {
+            h.retune(rf.freq_hz, rf.tx_gain_db, rf.amp)?;
+            let _ = txc;
+            logln!("[tx] retuned: {:.3} MHz, TX VGA {} dB, amp {}", rf.freq_hz as f64 / 1e6, rf.tx_gain_db, if rf.amp { "ON" } else { "off" });
+        }
+        Ok(())
+    }
+
     pub fn underruns(&self) -> u64 {
         match &self.sink {
-            Sink::Hackrf(h, _) => h.underruns(),
+            Sink::Hackrf(h, ..) => h.underruns(),
             _ => 0,
         }
     }
@@ -254,17 +300,31 @@ impl Transmit {
     }
 }
 
-fn run(cfg: &Config, target: &Target, opts: &RunOptions, stop: &Arc<AtomicBool>, status: &Arc<Mutex<Status>>) -> Result<()> {
+/// Runs until stopped (Ok(None)) or until the transmission settings change (Ok(Some(new config))).
+fn run(
+    cfg: &Config,
+    target: &Target,
+    opts: &RunOptions,
+    stop: &Arc<AtomicBool>,
+    status: &Arc<Mutex<Status>>,
+    updates: &std::sync::mpsc::Receiver<Config>,
+) -> Result<Option<Config>> {
+    let mut cfg = cfg.clone();
     let p = cfg.params()?;
-    let planned = mux::config::plan(cfg, p.ts_bitrate(), opts.base_dir.as_deref())?;
+    let ff = mux::probe_ffmpeg()?;
+    logln!("[run] ffmpeg: {}", ff.summary());
+    if !ff.has_x264 {
+        logln!("[run] note: using MPEG-2 video. Use the ffmpeg.exe bundled with dvbt-tx for H.264 (better quality per bit).");
+    }
+    let planned = mux::config::plan(&cfg, p.ts_bitrate(), opts.base_dir.as_deref(), ff.codec())?;
     let rate = p.ts_bitrate();
 
     // open the output before starting encoders, so a missing HackRF fails fast
     let mut tx = None;
     let mut ts_out = None;
     match target {
-        Target::Hackrf(serial) => tx = Some(Transmit::new(&p, &Rf::from_config(cfg), None, false, serial.clone(), false)?),
-        Target::IqFile(path) => tx = Some(Transmit::new(&p, &Rf::from_config(cfg), Some(path.clone()), false, None, path != "-")?),
+        Target::Hackrf(serial) => tx = Some(Transmit::new(&p, &Rf::from_config(&cfg), None, false, serial.clone(), false)?),
+        Target::IqFile(path) => tx = Some(Transmit::new(&p, &Rf::from_config(&cfg), Some(path.clone()), false, None, path != "-")?),
         Target::TsFile(path) => ts_out = Some((open_out(path)?, Pacer { start: Instant::now() })),
     }
     status.lock().unwrap().what = match target {
@@ -272,19 +332,20 @@ fn run(cfg: &Config, target: &Target, opts: &RunOptions, stop: &Arc<AtomicBool>,
         Target::IqFile(f) => format!("Writing IQ to {f}"),
         Target::TsFile(f) => format!("Recording multiplex to {f}"),
     };
-    let (mut m, children) = mux::start(cfg, &planned, stop.clone())?;
+    let mut mux = mux::Mux::start(&cfg, &planned, &ff.path)?;
     logln!("[run] {} channels, {:.3} Mbit/s multiplex", planned.len(), rate / 1e6);
 
     let mut n: u64 = 0;
     let mut last_status = Instant::now();
     let mut last_log = Instant::now();
+    let mut restart: Option<Config> = None;
     let res = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) {
             let t = n as f64 * 1504.0 / rate;
             if opts.seconds.map(|s| t >= s).unwrap_or(false) {
                 break;
             }
-            let pk = m.next_packet();
+            let pk = mux.remux.next_packet();
             if let Some(tx) = tx.as_mut() {
                 tx.push(&pk)?;
             } else if let Some((w, pacer)) = ts_out.as_mut() {
@@ -296,13 +357,45 @@ fn run(cfg: &Config, target: &Target, opts: &RunOptions, stop: &Arc<AtomicBool>,
             n += 1;
             if last_status.elapsed() > Duration::from_millis(500) {
                 last_status = Instant::now();
+                // live updates (keep only the newest)
+                if let Some(new) = updates.try_iter().last() {
+                    let np = new.params();
+                    let t_old = &cfg.transmitter;
+                    let t_new = &new.transmitter;
+                    if np.as_ref().ok() != Some(&p) || t_old.oversample != t_new.oversample || t_old.iq_rms != t_new.iq_rms {
+                        if np.is_ok() {
+                            restart = Some(new);
+                            break;
+                        }
+                        logln!("[error] update ignored: {:#}", np.unwrap_err());
+                    } else {
+                        match mux::config::plan(&new, rate, opts.base_dir.as_deref(), ff.codec()) {
+                            Ok(planned) => {
+                                if t_old.frequency_mhz != t_new.frequency_mhz || t_old.tx_gain_db != t_new.tx_gain_db || t_old.amp != t_new.amp {
+                                    if let Some(tx) = tx.as_ref() {
+                                        tx.retune(&Rf::from_config(&new))?;
+                                    }
+                                }
+                                mux.apply(&new, &planned)?;
+                                cfg = new;
+                                let mut st = status.lock().unwrap();
+                                st.what = match target {
+                                    Target::Hackrf(_) => format!("Transmitting on {:.3} MHz", cfg.transmitter.frequency_mhz),
+                                    _ => st.what.clone(),
+                                };
+                            }
+                            Err(e) => logln!("[error] update not applied: {e:#}"),
+                        }
+                    }
+                }
                 let mut st = status.lock().unwrap();
                 st.seconds = t;
                 if let Some(tx) = tx.as_ref() {
                     st.clipped_pct = tx.clipped_pct();
                     st.underruns = tx.underruns();
                 }
-                st.channels = m
+                st.channels = mux
+                    .remux
                     .channel_status()
                     .into_iter()
                     .map(|(name, state, b)| ChannelState { name, state: state.to_string(), buffered_s: b })
@@ -315,8 +408,10 @@ fn run(cfg: &Config, target: &Target, opts: &RunOptions, stop: &Arc<AtomicBool>,
         }
         Ok(())
     })();
-    stop.store(true, Ordering::Relaxed);
-    mux::kill_all(&children);
+    if restart.is_none() {
+        stop.store(true, Ordering::Relaxed);
+    }
+    mux.stop_all();
     if let Some(tx) = tx.as_mut() {
         tx.finish()?;
     }
@@ -324,5 +419,5 @@ fn run(cfg: &Config, target: &Target, opts: &RunOptions, stop: &Arc<AtomicBool>,
         w.flush()?;
     }
     logln!("[run] stopped after {:.1}s", n as f64 * 1504.0 / rate);
-    res
+    res.map(|_| restart)
 }

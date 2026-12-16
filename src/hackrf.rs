@@ -123,7 +123,7 @@ impl HackRf {
 
     /// Configure and start transmitting. Feed interleaved int8 IQ through the returned sender.
     pub fn start_tx(&mut self, c: &TxConfig) -> Result<SyncSender<Vec<u8>>> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(48);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
         unsafe {
             let l = &self.lib;
             let sr: Symbol<extern "C" fn(*mut c_void, f64) -> c_int> = l.get(b"hackrf_set_sample_rate")?;
@@ -170,6 +170,19 @@ impl HackRf {
             };
             format!("{board}, firmware {ver}")
         }
+    }
+
+    /// Change frequency / gain / amp while transmitting.
+    pub fn retune(&self, freq_hz: u64, txvga_db: u32, amp: bool) -> Result<()> {
+        unsafe {
+            let f: Symbol<extern "C" fn(*mut c_void, u64) -> c_int> = self.lib.get(b"hackrf_set_freq")?;
+            check(f(self.dev, freq_hz), "set_freq")?;
+            let g: Symbol<extern "C" fn(*mut c_void, u32) -> c_int> = self.lib.get(b"hackrf_set_txvga_gain")?;
+            check(g(self.dev, txvga_db.min(47)), "set_txvga_gain")?;
+            let a: Symbol<extern "C" fn(*mut c_void, u8) -> c_int> = self.lib.get(b"hackrf_set_amp_enable")?;
+            check(a(self.dev, amp as u8), "set_amp_enable")?;
+        }
+        Ok(())
     }
 
     pub fn underruns(&self) -> u64 {

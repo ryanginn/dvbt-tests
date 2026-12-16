@@ -55,11 +55,13 @@ pub fn packetize(pid: u16, section: &[u8], cc: &mut u8) -> Vec<[u8; 188]> {
 }
 
 /// Wraps a long-form section body (bytes after section_length) with header + CRC.
-fn long_section(table_id: u8, ext: u16, version: u8, body: &[u8]) -> Vec<u8> {
+/// `dvb` sets the bit after section_syntax_indicator (reserved_future_use = 1 in DVB SI;
+/// '0' in MPEG PSI such as the PAT). The CRC is computed over the final header.
+fn long_section(table_id: u8, ext: u16, version: u8, body: &[u8], dvb: bool) -> Vec<u8> {
     let len = 5 + body.len() + 4;
     let mut s = vec![
         table_id,
-        0xb0 | ((len >> 8) as u8 & 0x0f), // section_syntax_indicator=1, '0'/reserved_future_use=1? -> 1011
+        if dvb { 0xf0 } else { 0xb0 } | ((len >> 8) as u8 & 0x0f),
         len as u8,
         (ext >> 8) as u8,
         ext as u8,
@@ -108,6 +110,8 @@ pub struct MuxInfo {
     pub frequency_hz: u64,
     pub services: Vec<ServiceInfo>,
     pub params: Params,
+    /// version_number of PAT/SDT/NIT, bumped whenever the line-up changes
+    pub version: u8,
 }
 
 pub fn pat(m: &MuxInfo) -> Vec<u8> {
@@ -117,9 +121,7 @@ pub fn pat(m: &MuxInfo) -> Vec<u8> {
         b.push(0xe0 | (s.pmt_pid >> 8) as u8);
         b.push(s.pmt_pid as u8);
     }
-    let mut s = long_section(0x00, m.tsid, 0, &b);
-    s[1] = (s[1] & 0x0f) | 0xb0;
-    s
+    long_section(0x00, m.tsid, m.version, &b, false)
 }
 
 pub fn sdt(m: &MuxInfo) -> Vec<u8> {
@@ -141,7 +143,7 @@ pub fn sdt(m: &MuxInfo) -> Vec<u8> {
         b.extend_from_slice(&running_free_ca.to_be_bytes());
         b.extend_from_slice(&desc);
     }
-    long_section(0x42, m.tsid, 0, &b).into_iter().enumerate().map(|(i, x)| if i == 1 { (x & 0x0f) | 0xf0 } else { x }).collect()
+    long_section(0x42, m.tsid, m.version, &b, true)
 }
 
 pub fn nit(m: &MuxInfo) -> Vec<u8> {
@@ -189,7 +191,7 @@ pub fn nit(m: &MuxInfo) -> Vec<u8> {
     ts.extend_from_slice(&td);
     b.extend_from_slice(&(0xf000u16 | ts.len() as u16).to_be_bytes());
     b.extend_from_slice(&ts);
-    long_section(0x40, m.network_id, 0, &b).into_iter().enumerate().map(|(i, x)| if i == 1 { (x & 0x0f) | 0xf0 } else { x }).collect()
+    long_section(0x40, m.network_id, m.version, &b, true)
 }
 
 fn bcd(x: u32) -> u8 {
@@ -217,8 +219,28 @@ mod tests {
     #[test]
     fn crc_known() {
         // CRC of a section including its CRC is 0
-        let s = long_section(0x00, 1, 0, &[0, 1, 0xe1, 0x00]);
+        let s = long_section(0x00, 1, 0, &[0, 1, 0xe1, 0x00], false);
         assert_eq!(crc32_mpeg(&s), 0);
+    }
+
+    #[test]
+    fn all_tables_have_valid_crc_and_dvb_header_bits() {
+        let m = MuxInfo {
+            tsid: 1,
+            onid: 0xff01,
+            network_id: 0xff01,
+            network_name: "Net".into(),
+            frequency_hz: 506_000_000,
+            services: vec![ServiceInfo { service_id: 0x101, pmt_pid: 0x1000, service_type: 0x16, name: "Café TV".into(), provider: "P".into(), lcn: 1 }],
+            params: Params::default(),
+            version: 3,
+        };
+        for (sec, b1) in [(pat(&m), 0xb0), (sdt(&m), 0xf0), (nit(&m), 0xf0)] {
+            assert_eq!(crc32_mpeg(&sec), 0, "table 0x{:02x}", sec[0]);
+            assert_eq!(sec[1] & 0xf0, b1, "table 0x{:02x}", sec[0]);
+            assert_eq!((sec[5] >> 1) & 0x1f, 3, "version");
+            assert_eq!(((sec[1] as usize & 0x0f) << 8) + sec[2] as usize + 3, sec.len());
+        }
     }
     #[test]
     fn mjd() {
