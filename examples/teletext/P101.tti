@@ -1,0 +1,16 @@
+DE,news
+PN,10100
+SC,0000
+PS,8000
+CT,8,T
+OL,1,A]GM   NEWS
+OL,3,GSubpage 1 of 2: pages with several
+OL,4,Gsubpages rotate every CT seconds.
+FL,100,102,100,100,100,100
+PN,10101
+SC,0001
+PS,8000
+CT,8,T
+OL,1,A]GM   NEWS
+OL,3,GSubpage 2 of 2.
+FL,100,102,100,100,100,100

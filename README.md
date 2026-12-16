@@ -44,10 +44,19 @@ See `examples/channels.toml`. Per service:
 | `source` | Any of:<br>• `test`<br>• a TVHeadend URL (`http://host:9981/stream/channel/<uuid>?profile=pass`)<br>• `https://…m3u8`<br>• `rtmp://…`<br>• a local file (looped) |
 | `kind` | `tv` (H.264 720×576 16:9), `hd` (H.264 1080p25) or `radio` |
 | `slides` | Folder of jpg/png. The radio becomes a slideshow channel with the audio from `source` (or `audio_source`). |
-| `video_codec`, `resolution`, `fps`, `aspect` | `h264`/`mpeg2` (default: H.264 if available), `"1280x720"` etc., `25`/`50`, `"16:9"`/`"4:3"` |
-| `audio_codec`, `x264_preset`, `gop` | `mp2`/`aac`/`ac3`, `ultrafast`…`medium`, keyframe interval in frames |
+| `video_codec` | `h264`, `mpeg2`, `hevc` (DVB-T2-era tuners only) or `copy`. Default: H.264 if available. `copy` passes the source's video through untouched, which costs almost no CPU and suits TVHeadend channels; `video_kbps` is then the space reserved for it. |
+| `resolution`, `fps`, `aspect` | `"1280x720"` etc., `25`/`50` (50 costs about twice the CPU), `"16:9"`/`"4:3"` |
+| `audio_codec`, `x264_preset`, `gop` | `mp2`/`aac`/`ac3`/`copy`, `ultrafast`…`medium` (also used for x265), keyframe interval in frames |
+| `teletext` | Folder of `.tti` pages (wxTED / edit.tf / VBIT format). Sent as DVB teletext (about 76 kbit/s). Files are re-read every few seconds while on air. |
+| `provider`, `hidden` | Provider name for this channel (default: the network's), and whether to hide it from the TV's list |
 | `video_kbps` / `audio_kbps` | Fixed rates. Leave `video_kbps` out to share the spare capacity automatically. |
 | `lcn`, `service_id` | Channel number shown on the TV, and the DVB service id (default `0x100 + lcn`; PIDs follow it) |
+
+Network settings (`[network]`):
+
+- **IDs.** `original_network_id` is the DVB-T value for your country, 0x2000 + the ISO 3166 code: Ireland 0x2174, UK 0x233a. `network_id` and `transport_stream_id` are also here.
+- **Names.** `network_name` and `provider`.
+- **Channel numbers.** `lcn_style` is `eacem` (default), `uk`, `nordig` or `none`.
 
 Transmitter settings:
 
@@ -59,14 +68,13 @@ Transmitter settings:
 
 - **One encoder per channel.** Each channel is its own supervised `ffmpeg`: x264 CBR plus MP2, written as a CBR TS at a planned rate. If one feed dies, only that channel restarts.
 - **Timing.** The remux places every packet at the time its position in its input implies, and restamps the PCR, so PCR jitter stays tiny.
-- **SI tables.** It drops each encoder's own SI and generates PAT, SDT, NIT and TDT. The NIT carries the terrestrial delivery descriptor and EACEM logical channel numbers.
+- **SI tables.** It drops each encoder's own SI and generates PAT, SDT, NIT and TDT. The NIT carries the terrestrial delivery descriptor and logical channel numbers. For `copy` channels the service type is read from the encoder's PMT. Teletext is inserted per channel, timed from that channel's PCR, and added to its PMT.
 - **Constant rate.** It pads with nulls to the exact DVB-T payload rate. The HackRF's sample clock paces everything.
 
 ## Not done yet
 
 - **MHEG-5.** DSM-CC carousel and red-button apps. Slideshow radio is currently a video service.
 - **EIT.** No now/next EPG (could come from XMLTV).
-- **Passthrough.** Feeds are always re-encoded; there's no remux-only mode for feeds that are already CBR-friendly.
 - **Spectrum mask.** No symbol windowing for a tighter shoulder.
 
 ## Development

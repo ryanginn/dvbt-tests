@@ -316,7 +316,7 @@ fn run(
     if !ff.has_x264 {
         logln!("[run] note: using MPEG-2 video. Use the ffmpeg.exe bundled with dvbt-tx for H.264 (better quality per bit).");
     }
-    let planned = mux::config::plan(&cfg, p.ts_bitrate(), opts.base_dir.as_deref(), ff.codec())?;
+    let planned = mux::config::plan(&cfg, p.ts_bitrate(), opts.base_dir.as_deref(), ff.encoders())?;
     let rate = p.ts_bitrate();
 
     // open the output before starting encoders, so a missing HackRF fails fast
@@ -369,7 +369,7 @@ fn run(
                         }
                         logln!("[error] update ignored: {:#}", np.unwrap_err());
                     } else {
-                        match mux::config::plan(&new, rate, opts.base_dir.as_deref(), ff.codec()) {
+                        match mux::config::plan(&new, rate, opts.base_dir.as_deref(), ff.encoders()) {
                             Ok(planned) => {
                                 if t_old.frequency_mhz != t_new.frequency_mhz || t_old.tx_gain_db != t_new.tx_gain_db || t_old.amp != t_new.amp {
                                     if let Some(tx) = tx.as_ref() {

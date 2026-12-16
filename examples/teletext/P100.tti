@@ -1,0 +1,15 @@
+DE,dvbt-tx index
+PN,10000
+SC,0000
+PS,8000
+CT,8,T
+OL,1,D]CM   dvbt-tx TELETEXT
+OL,3,FWelcome to your own DVB-T multiplex.
+OL,5,GPages come from .tti files in the
+OL,6,Gchannel's teletext folder. Edit them
+OL,7,Gwhile on air: changes go out within
+OL,8,Ga few seconds.
+OL,10,CNews . . . . . . . . . . . . . 101
+OL,11,CAbout this transmitter  . . . . 102
+OL,23,ANews  BAbout  CIndex  FIndex
+FL,101,102,100,100,100,100

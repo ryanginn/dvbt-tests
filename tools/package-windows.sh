@@ -13,7 +13,7 @@ cp target/x86_64-pc-windows-gnu/release/dvbt-tx.exe "$PKG/"
 cp dist/windows-deps/*.dll dist/windows-deps/ffmpeg.exe "$PKG/"
 cp dist/windows-deps/LICENSE-* dist/windows-deps/SOURCES.txt "$PKG/licenses/"
 cp examples/channels.toml "$PKG/"
-cp -r examples/slides "$PKG/"
+cp -r examples/slides examples/teletext "$PKG/"
 cp README.md "$PKG/README.md"
 cat > "$PKG/START HERE.txt" <<'T'
 dvbt-tx: DVB-T transmitter for the HackRF One
@@ -26,7 +26,7 @@ dvbt-tx: DVB-T transmitter for the HackRF One
 4. Press "Start transmitting", then scan/tune your tuner to the UHF channel shown
    (default channel 25 = 506 MHz, 8 MHz bandwidth).
 
-ffmpeg.exe (with x264) is included and used automatically. To use another one, set DVBT_FFMPEG to its full path.
+ffmpeg.exe (with x264 and x265) is included and used automatically. To use another one, set DVBT_FFMPEG to its full path.
 While on air you can edit channels and press "Apply changes to air": only changed channels restart.
 "Record 30 s test .ts" builds the multiplex without transmitting: open it in VLC to check channels.
 Command line still works: dvbt-tx.exe --help

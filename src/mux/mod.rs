@@ -1,5 +1,6 @@
 pub mod config;
 pub mod remux;
+pub mod teletext;
 pub mod si;
 
 use anyhow::{Context, Result};
@@ -44,20 +45,22 @@ pub struct FfmpegInfo {
     pub path: String,
     pub version: String,
     pub has_x264: bool,
+    pub has_x265: bool,
     pub has_mp2: bool,
     pub has_https: bool,
 }
 
 impl FfmpegInfo {
-    pub fn codec(&self) -> config::VideoCodec {
-        if self.has_x264 { config::VideoCodec::H264 } else { config::VideoCodec::Mpeg2 }
+    pub fn encoders(&self) -> config::Encoders {
+        config::Encoders { x264: self.has_x264, x265: self.has_x265 }
     }
     pub fn summary(&self) -> String {
         format!(
-            "{} ({}): video {}{}",
+            "{} ({}): video {}{}{}",
             self.path,
             self.version,
             if self.has_x264 { "H.264 (x264)" } else { "MPEG-2 (this ffmpeg has no libx264)" },
+            if self.has_x265 { ", HEVC (x265)" } else { "" },
             if self.has_https { "" } else { ", no https support" }
         )
     }
@@ -81,6 +84,7 @@ pub fn probe_ffmpeg() -> Result<FfmpegInfo> {
     let has = |list: &str, name: &str| list.lines().any(|l| l.split_whitespace().any(|w| w == name));
     let info = FfmpegInfo {
         has_x264: has(&enc, "libx264"),
+        has_x265: has(&enc, "libx265"),
         has_mp2: has(&enc, "mp2"),
         has_https: has(&prot, "https"),
         path,
@@ -90,6 +94,45 @@ pub fn probe_ffmpeg() -> Result<FfmpegInfo> {
         anyhow::bail!("{} has no MP2 audio encoder; use the ffmpeg.exe bundled with dvbt-tx", info.path);
     }
     Ok(info)
+}
+
+/// Decoder complaints about a damaged or mid-stream-joined source. They are expected for a
+/// moment after connecting to a live feed (the decoder waits for the next keyframe and
+/// SPS/PPS), so they are counted and summarised rather than flooding the log.
+fn is_source_glitch(line: &str) -> bool {
+    const PATTERNS: [&str; 30] = [
+        "non-existing SPS",
+        "non-existing PPS",
+        "no frame!",
+        "decode_slice_header error",
+        "error while decoding MB",
+        "concealing",
+        "co located POCs unavailable",
+        "mmco: unref short failure",
+        "Invalid NAL unit",
+        "missing picture in access unit",
+        "eference picture missing",
+        "Missing reference picture",
+        "illegal short term buffer state",
+        "number of reference frames",
+        "PES packet size mismatch",
+        "Packet corrupt",
+        "corrupt decoded frame",
+        "top block unavailable",
+        "left block unavailable",
+        "cabac decode",
+        "Error splitting the input into NAL units",
+        "ac-tex damaged",
+        "Warning MVs not available",
+        "invalid cbp",
+        "Invalid frame dimensions 0x0",
+        "Increasing reorder buffer",
+        "Header missing",
+        "Last message repeated",
+        "Continuity check failed",
+        "decoding for stream 0 failed",
+    ];
+    PATTERNS.iter().any(|p| line.contains(p))
 }
 
 /// One supervised ffmpeg encoder feeding one remux input.
@@ -121,11 +164,33 @@ impl Runner {
                             let name = p.name.clone();
                             std::thread::spawn(move || {
                                 use std::io::BufRead;
-                                for line in std::io::BufReader::new(err).lines().map_while(|l| l.ok()) {
-                                    if !line.contains("deprecated pixel format") && !line.trim().is_empty() {
-                                        crate::logln!("[ffmpeg {name}] {line}");
+                                let mut glitches = 0u32;
+                                let mut since = std::time::Instant::now();
+                                let report = |n: &mut u32, since: &mut std::time::Instant| {
+                                    if *n > 0 {
+                                        crate::logln!(
+                                            "[ffmpeg {name}] source: {n} damaged/incomplete frames skipped in {:.0}s{}",
+                                            since.elapsed().as_secs_f64(),
+                                            " (normal for a moment after joining a live stream; if it keeps repeating, the source or network is dropping data)"
+                                        );
                                     }
+                                    *n = 0;
+                                    *since = std::time::Instant::now();
+                                };
+                                for line in std::io::BufReader::new(err).lines().map_while(|l| l.ok()) {
+                                    if line.contains("deprecated pixel format") || line.trim().is_empty() {
+                                        continue;
+                                    }
+                                    if is_source_glitch(&line) {
+                                        glitches += 1;
+                                        if since.elapsed().as_secs() >= 10 {
+                                            report(&mut glitches, &mut since);
+                                        }
+                                        continue;
+                                    }
+                                    crate::logln!("[ffmpeg {name}] {line}");
                                 }
+                                report(&mut glitches, &mut since);
                             });
                         }
                         *child2.lock().unwrap() = Some(c);
@@ -184,11 +249,13 @@ fn mux_info(cfg: &Config, planned: &[Planned], version: u8) -> Result<si::MuxInf
                 pmt_pid: p.pmt_pid,
                 service_type: p.service_type,
                 name: p.name.clone(),
-                provider: cfg.network.provider.clone(),
+                provider: p.provider.clone().unwrap_or_else(|| cfg.network.provider.clone()),
                 lcn: p.lcn,
+                visible: p.visible,
             })
             .collect(),
         params: cfg.params()?,
+        lcn_pds: cfg.network.lcn_pds(),
         version,
     })
 }
@@ -199,14 +266,13 @@ pub struct Mux {
     pub remux: Remux,
     runners: Vec<Runner>,
     ffmpeg: String,
-    version: u8,
 }
 
 impl Mux {
     pub fn start(cfg: &Config, planned: &[Planned], ffmpeg: &str) -> Result<Mux> {
         let params = cfg.params()?;
         let remux = Remux::new(mux_info(cfg, planned, 0)?, params.ts_bitrate());
-        let mut m = Mux { remux, runners: Vec::new(), ffmpeg: ffmpeg.to_string(), version: 0 };
+        let mut m = Mux { remux, runners: Vec::new(), ffmpeg: ffmpeg.to_string() };
         for p in planned {
             m.add(p.clone());
         }
@@ -215,7 +281,8 @@ impl Mux {
 
     fn add(&mut self, p: Planned) {
         let q: SharedQueue = Arc::new(Mutex::new(InputQueue::default()));
-        self.remux.add_input(p.service_id, &p.name, q.clone(), p.mux_bps as f64);
+        let opts = remux::InputOpts { pmt_pid: p.pmt_pid, snoop_type: p.copy.then_some(p.hd), teletext: p.teletext.clone() };
+        self.remux.add_input(p.service_id, &p.name, q.clone(), p.mux_bps as f64, opts);
         self.runners.push(Runner::spawn(p, self.ffmpeg.clone(), q));
     }
 
@@ -227,7 +294,10 @@ impl Mux {
         let mut keep = Vec::new();
         for r in std::mem::take(&mut self.runners) {
             let same = planned.iter().any(|p| {
-                p.service_id == r.planned.service_id && p.ffmpeg_args == r.planned.ffmpeg_args && p.mux_bps == r.planned.mux_bps
+                p.service_id == r.planned.service_id
+                    && p.ffmpeg_args == r.planned.ffmpeg_args
+                    && p.mux_bps == r.planned.mux_bps
+                    && p.teletext == r.planned.teletext
             });
             if same {
                 keep.push(r);
@@ -247,9 +317,8 @@ impl Mux {
                 r.planned = p.clone(); // name/LCN-only changes
             }
         }
-        self.version = (self.version + 1) % 32;
-        self.remux.set_info(mux_info(cfg, planned, self.version)?);
-        crate::logln!("[mux] line-up updated: {} channel(s), {} encoder change(s), tables version {}", planned.len(), changed, self.version);
+        self.remux.set_info(mux_info(cfg, planned, 0)?);
+        crate::logln!("[mux] line-up updated: {} channel(s), {} encoder change(s), tables version {}", planned.len(), changed, self.remux.version());
         Ok(())
     }
 

@@ -77,7 +77,27 @@ struct InputState {
     anchor: Option<f64>,
     generation: u32,
     name: String,
+    opts: InputOpts,
+    /// service type learned from the PMT
+    learned_type: Option<u8>,
+    /// teletext carousel, its continuity counter and next send time
+    teletext: Option<(super::teletext::Carousel, u8, f64)>,
+    /// last PCR sent for this channel: (output time, PCR in 27 MHz units)
+    last_pcr: Option<(f64, u64)>,
 }
+
+/// How the remux treats one channel's stream.
+#[derive(Clone, Debug, Default)]
+pub struct InputOpts {
+    pub pmt_pid: u16,
+    /// video is passed through: learn the real codec from the encoder's PMT (HD flag for the type)
+    pub snoop_type: Option<bool>,
+    /// insert teletext from this folder of .tti files, on this PID
+    pub teletext: Option<(std::path::PathBuf, u16)>,
+}
+
+/// Teletext packets per second per channel (3 lines each: 150 lines/s, ~75 kbit/s).
+pub const TELETEXT_PPS: f64 = 50.0;
 
 struct SiItem {
     period: f64,
@@ -110,22 +130,47 @@ impl Remux {
         Remux { info, inputs: Vec::new(), si, pending: VecDeque::new(), rate, n: 0, prebuffer: 0.8, stats_nulls: 0, log: true }
     }
 
-    pub fn add_input(&mut self, sid: u16, name: &str, q: SharedQueue, rate_bps: f64) {
-        self.inputs.push(InputState { sid, q, rate: rate_bps, anchor: None, generation: u32::MAX, name: name.to_string() });
+    pub fn add_input(&mut self, sid: u16, name: &str, q: SharedQueue, rate_bps: f64, opts: InputOpts) {
+        let teletext = opts.teletext.as_ref().map(|(dir, _)| (super::teletext::Carousel::new(dir, &self.info.network_name), 0u8, 0.0));
+        self.inputs.push(InputState {
+            sid,
+            q,
+            rate: rate_bps,
+            anchor: None,
+            generation: u32::MAX,
+            name: name.to_string(),
+            opts,
+            learned_type: None,
+            teletext,
+            last_pcr: None,
+        });
+    }
+
+    /// Version number of the current PAT/SDT/NIT.
+    pub fn version(&self) -> u8 {
+        self.info.version
     }
 
     pub fn remove_input(&mut self, sid: u16) {
         self.inputs.retain(|i| i.sid != sid);
     }
 
-    /// Replace the line-up tables (PAT/SDT/NIT) and send them straight away.
-    pub fn set_info(&mut self, info: MuxInfo) {
+    /// Replace the line-up tables (PAT/SDT/NIT) with a new version and send them straight away.
+    pub fn set_info(&mut self, mut info: MuxInfo) {
         for inp in self.inputs.iter_mut() {
-            if let Some(s) = info.services.iter().find(|s| s.service_id == inp.sid) {
+            if let Some(s) = info.services.iter_mut().find(|s| s.service_id == inp.sid) {
                 inp.name = s.name.clone();
+                if let Some(t) = inp.learned_type {
+                    s.service_type = t;
+                }
             }
         }
+        info.version = (self.info.version + 1) % 32;
         self.info = info;
+        self.resend_tables();
+    }
+
+    fn resend_tables(&mut self) {
         let t = self.t_now();
         for s in self.si.iter_mut() {
             if s.kind < 3 {
@@ -183,6 +228,26 @@ impl Remux {
                 self.si[i].next = t + self.si[i].period;
                 self.make_si(i);
             }
+        }
+        // teletext for channels that are on air, timed from the channel's own clock
+        for inp in self.inputs.iter_mut() {
+            let (Some((pcr_t, pcr)), Some(tt_pid)) = (inp.last_pcr, inp.opts.teletext.as_ref().map(|x| x.1)) else { continue };
+            let Some((car, cc, next)) = inp.teletext.as_mut() else { continue };
+            if *next > t || inp.anchor.is_none() {
+                continue;
+            }
+            let from = if *next == 0.0 || t - *next > 1.0 { t } else { *next };
+            *next = from + 1.0 / TELETEXT_PPS;
+            let pts = (pcr as f64 / 300.0 + (t - pcr_t + 0.2) * 90_000.0) as u64;
+            let pes = car.pes(pts);
+            let mut pk = [0u8; 188];
+            pk[0] = 0x47;
+            pk[1] = 0x40 | (tt_pid >> 8) as u8;
+            pk[2] = tt_pid as u8;
+            pk[3] = 0x10 | *cc;
+            *cc = (*cc + 1) & 0x0f;
+            pk[4..].copy_from_slice(&pes);
+            self.pending.push_back(pk);
         }
         if let Some(p) = self.pending.pop_front() {
             return p;
@@ -245,11 +310,25 @@ impl Remux {
             }
         }
         if let Some((i, due)) = best {
-            let inp = &self.inputs[i];
+            let inp = &mut self.inputs[i];
             let mut g = inp.q.lock().unwrap();
             let mut pk = g.q.pop_front().unwrap().data;
             drop(g);
-            restamp_pcr(&mut pk, t - due);
+            let is_pmt = si::pid_of(&pk) == inp.opts.pmt_pid && pk[1] & 0x40 != 0;
+            if let Some(pcr) = restamp_pcr(&mut pk, t - due) {
+                inp.last_pcr = Some((t, pcr));
+            }
+            if is_pmt {
+                if let (Some((_, tt_pid)), Some((car, _, _))) = (&inp.opts.teletext, &inp.teletext) {
+                    let (m, p) = car.first_page;
+                    add_es_to_pmt(&mut pk, 0x06, *tt_pid, &super::teletext::descriptor(m, p));
+                }
+                if let Some(hd) = inp.opts.snoop_type {
+                    if let Some(st) = service_type_from_pmt(&pk, hd) {
+                        self.learn_type(i, st);
+                    }
+                }
+            }
             return pk;
         }
         self.stats_nulls += 1;
@@ -257,11 +336,120 @@ impl Remux {
     }
 }
 
-/// Adds `delay` seconds to the PCR in the adaptation field, if present.
-fn restamp_pcr(p: &mut [u8; 188], delay: f64) {
+impl Remux {
+    fn learn_type(&mut self, i: usize, t: u8) {
+        let inp = &mut self.inputs[i];
+        if inp.learned_type == Some(t) {
+            return;
+        }
+        inp.learned_type = Some(t);
+        let sid = inp.sid;
+        let name = inp.name.clone();
+        if let Some(s) = self.info.services.iter_mut().find(|s| s.service_id == sid) {
+            if s.service_type != t {
+                s.service_type = t;
+                self.info.version = (self.info.version + 1) % 32;
+                self.resend_tables();
+            }
+        }
+        if self.log {
+            crate::logln!("[mux] {name}: source video is {}", service_type_name(t));
+        }
+    }
+}
+
+pub fn service_type_name(t: u8) -> &'static str {
+    match t {
+        0x01 => "MPEG-2 SD",
+        0x11 => "MPEG-2 HD",
+        0x16 => "H.264 SD",
+        0x19 => "H.264 HD",
+        0x1f => "HEVC",
+        0x02 => "audio only",
+        _ => "other",
+    }
+}
+
+/// DVB service type for the video codec found in a single-packet PMT.
+fn service_type_from_pmt(p: &[u8; 188], hd: bool) -> Option<u8> {
+    let mut off = 4;
+    if p[3] & 0x20 != 0 {
+        off += 1 + p[4] as usize;
+    }
+    off += 1 + *p.get(off)? as usize; // pointer field
+    let sec = p.get(off..)?;
+    if sec.len() < 12 || sec[0] != 0x02 {
+        return None;
+    }
+    let len = (((sec[1] & 0x0f) as usize) << 8 | sec[2] as usize) + 3;
+    let end = len.checked_sub(4)?.min(sec.len());
+    let mut i = 12 + (((sec[10] & 0x0f) as usize) << 8 | sec[11] as usize);
+    let mut audio = false;
+    while i + 5 <= end {
+        let st = sec[i];
+        let es_len = ((sec[i + 3] & 0x0f) as usize) << 8 | sec[i + 4] as usize;
+        match st {
+            0x01 | 0x02 => return Some(if hd { 0x11 } else { 0x01 }),
+            0x1b => return Some(if hd { 0x19 } else { 0x16 }),
+            0x24 => return Some(0x1f),
+            0x03 | 0x04 | 0x0f | 0x11 | 0x06 | 0x81 => audio = true,
+            _ => {}
+        }
+        i += 5 + es_len;
+    }
+    audio.then_some(0x02)
+}
+
+/// Adds an elementary stream (with one descriptor) to a single-packet PMT and fixes its CRC.
+fn add_es_to_pmt(p: &mut [u8; 188], stream_type: u8, pid: u16, desc: &[u8]) {
+    let mut off = 4;
+    if p[3] & 0x20 != 0 {
+        off += 1 + p[4] as usize;
+    }
+    if off >= 188 {
+        return;
+    }
+    off += 1 + p[off] as usize; // pointer field
+    if off + 12 > 188 || p[off] != 0x02 {
+        return;
+    }
+    let len = ((p[off + 1] & 0x0f) as usize) << 8 | p[off + 2] as usize;
+    let end = off + 3 + len; // one past the CRC
+    let add = 5 + desc.len();
+    if end > 188 || end + add > 188 || len < 13 {
+        return;
+    }
+    // already there?
+    let mut i = off + 12 + ((((p[off + 10] & 0x0f) as usize) << 8) | p[off + 11] as usize);
+    while i + 5 <= end - 4 {
+        if ((p[i + 1] & 0x1f) as u16) << 8 | p[i + 2] as u16 == pid {
+            return;
+        }
+        i += 5 + ((((p[i + 3] & 0x0f) as usize) << 8) | p[i + 4] as usize);
+    }
+    let ins = end - 4;
+    let mut entry = vec![stream_type, 0xe0 | (pid >> 8) as u8, pid as u8, 0xf0, desc.len() as u8];
+    entry.extend_from_slice(desc);
+    let tail: Vec<u8> = p[ins..188 - add].to_vec();
+    p[ins..ins + add].copy_from_slice(&entry);
+    p[ins + add..].copy_from_slice(&tail);
+    let new_len = len + add;
+    p[off + 1] = (p[off + 1] & 0xf0) | (new_len >> 8) as u8;
+    p[off + 2] = new_len as u8;
+    let crc_at = off + 3 + new_len - 4;
+    let crc = si::crc32_mpeg(&p[off..crc_at]);
+    p[crc_at..crc_at + 4].copy_from_slice(&crc.to_be_bytes());
+    // anything after the section is stuffing
+    for b in p[crc_at + 4..].iter_mut() {
+        *b = 0xff;
+    }
+}
+
+/// Adds `delay` seconds to the PCR in the adaptation field, if present; returns the new PCR.
+fn restamp_pcr(p: &mut [u8; 188], delay: f64) -> Option<u64> {
     let afc = (p[3] >> 4) & 3;
     if afc & 2 == 0 || p[4] < 7 || p[5] & 0x10 == 0 {
-        return;
+        return None;
     }
     let b = &p[6..12];
     let base = ((b[0] as u64) << 25) | ((b[1] as u64) << 17) | ((b[2] as u64) << 9) | ((b[3] as u64) << 1) | ((b[4] as u64) >> 7);
@@ -276,4 +464,5 @@ fn restamp_pcr(p: &mut [u8; 188], delay: f64) {
     p[9] = (base >> 1) as u8;
     p[10] = (((base & 1) as u8) << 7) | 0x7e | ((ext >> 8) as u8 & 1);
     p[11] = ext as u8;
+    Some(pcr)
 }

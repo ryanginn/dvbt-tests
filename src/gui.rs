@@ -302,6 +302,51 @@ impl App {
         }
 
         ui.add_space(10.0);
+        egui::CollapsingHeader::new("Network & provider (NIT / SDT)").default_open(true).show(ui, |ui| {
+            let n = &mut self.cfg.network;
+            egui::Grid::new("net").num_columns(2).show(ui, |ui| {
+                ui.label("Country preset").on_hover_text("Sets the original network ID to the country's DVB-T value (0x2000 + ISO country code) and the matching channel-number format. Some TVs ignore networks from another country.");
+                ui.horizontal(|ui| {
+                    for (label, onid, lcn) in [("Ireland", 0x2174u16, None), ("UK", 0x233a, Some("uk")), ("Private", 0xff01, None)] {
+                        if ui.selectable_label(n.original_network_id == onid, label).clicked() {
+                            n.original_network_id = onid;
+                            n.lcn_style = lcn.map(String::from);
+                            ch = true;
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Network name");
+                ch |= ui.text_edit_singleline(&mut n.network_name).changed();
+                ui.end_row();
+                ui.label("Provider").on_hover_text("Default provider for every channel (each channel can override it)");
+                ch |= ui.text_edit_singleline(&mut n.provider).changed();
+                ui.end_row();
+                ui.label("Channel numbers").on_hover_text("Which LCN format to put in the NIT. Pick the one your TV's region expects if it ignores the numbers.");
+                let cur = n.lcn_style.clone().unwrap_or_else(|| "eacem".into());
+                let label = config::LCN_STYLES.iter().find(|(k, _)| *k == cur).map(|(_, l)| *l).unwrap_or("?");
+                egui::ComboBox::new("lcnstyle", "").selected_text(label).width(230.0).show_ui(ui, |ui| {
+                    for (k, l) in config::LCN_STYLES {
+                        if ui.selectable_label(cur == k, l).clicked() {
+                            n.lcn_style = if k == "eacem" { None } else { Some(k.into()) };
+                            ch = true;
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Network ID");
+                ch |= ui.add(egui::DragValue::new(&mut n.network_id).hexadecimal(4, false, true)).changed();
+                ui.end_row();
+                ui.label("Orig. network ID");
+                ch |= ui.add(egui::DragValue::new(&mut n.original_network_id).hexadecimal(4, false, true)).changed();
+                ui.end_row();
+                ui.label("Transport stream ID");
+                ch |= ui.add(egui::DragValue::new(&mut n.transport_stream_id)).changed();
+                ui.end_row();
+            });
+            ui.label(RichText::new("Changes go out live with \"Apply changes to air\"; most TVs need a rescan to show new names.").weak().small());
+        });
+        ui.add_space(10.0);
         ui.heading("ffmpeg");
         let ff = self.ffmpeg.lock().unwrap().clone();
         match ff {
@@ -311,6 +356,9 @@ impl App {
             Some(Ok(info)) => {
                 ui.label(RichText::new(&info.path).small());
                 ui.label(format!("version {}", info.version));
+                if info.has_x265 {
+                    ui.colored_label(Color32::LIGHT_GREEN, "HEVC (x265) available");
+                }
                 if info.has_x264 {
                     ui.colored_label(Color32::LIGHT_GREEN, "H.264 (x264) available");
                 } else {
@@ -328,27 +376,6 @@ impl App {
             probe_ffmpeg_bg(self.ffmpeg.clone());
         }
 
-        ui.add_space(10.0);
-        egui::CollapsingHeader::new("Network (channel scan names / IDs)").show(ui, |ui| {
-            let n = &mut self.cfg.network;
-            egui::Grid::new("net").num_columns(2).show(ui, |ui| {
-                ui.label("Network name");
-                ch |= ui.text_edit_singleline(&mut n.network_name).changed();
-                ui.end_row();
-                ui.label("Provider");
-                ch |= ui.text_edit_singleline(&mut n.provider).changed();
-                ui.end_row();
-                ui.label("Network ID");
-                ch |= ui.add(egui::DragValue::new(&mut n.network_id).hexadecimal(4, false, true)).changed();
-                ui.end_row();
-                ui.label("Orig. network ID");
-                ch |= ui.add(egui::DragValue::new(&mut n.original_network_id).hexadecimal(4, false, true)).changed();
-                ui.end_row();
-                ui.label("Transport stream ID");
-                ch |= ui.add(egui::DragValue::new(&mut n.transport_stream_id)).changed();
-                ui.end_row();
-            });
-        });
         self.dirty |= ch;
     }
 
@@ -561,7 +588,36 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
         ch |= ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(320.0)).changed();
         ui.end_row();
         ui.label("Channel number (LCN)");
-        ch |= ui.add(egui::DragValue::new(&mut s.lcn).range(1..=999)).changed();
+        ui.horizontal(|ui| {
+            ch |= ui.add(egui::DragValue::new(&mut s.lcn).range(1..=999)).changed();
+            ch |= ui.checkbox(&mut s.hidden, "hidden").on_hover_text("Leave out of the TV's channel list").changed();
+        });
+        ui.end_row();
+        ui.label("Teletext folder").on_hover_text(".tti pages (wxTED, edit.tf, VBIT format). Edits to the files go out within a few seconds.");
+        ui.horizontal(|ui| {
+            let mut text = s.teletext.clone().unwrap_or_default();
+            if ui.add(egui::TextEdit::singleline(&mut text).desired_width(300.0).hint_text("(none)")).changed() {
+                s.teletext = if text.trim().is_empty() { None } else { Some(text) };
+                ch = true;
+            }
+            if ui.button("Choose…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    s.teletext = Some(p.to_string_lossy().to_string());
+                    ch = true;
+                }
+            }
+            if s.teletext.is_some() && ui.button("Clear").clicked() {
+                s.teletext = None;
+                ch = true;
+            }
+        });
+        ui.end_row();
+        ui.label("Provider");
+        let mut prov = s.provider.clone().unwrap_or_default();
+        if ui.add(egui::TextEdit::singleline(&mut prov).desired_width(320.0).hint_text("(network's provider)")).changed() {
+            s.provider = if prov.trim().is_empty() { None } else { Some(prov) };
+            ch = true;
+        }
         ui.end_row();
         ui.label("Type");
         ui.horizontal(|ui| {
@@ -624,7 +680,8 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
         }
 
         if s.kind != Kind::Radio || s.slides.is_some() {
-            ui.label("Video bitrate");
+            ui.label(if s.video_copy() { "Video bitrate (reserved)" } else { "Video bitrate" })
+                .on_hover_text("With Copy, this is the space kept for the source's own bitrate: set it at or above what the source sends");
             ui.horizontal(|ui| {
                 let mut auto = s.video_kbps.is_none();
                 if ui.checkbox(&mut auto, "auto (share spare capacity)").changed() {
@@ -652,10 +709,12 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
                 ui.label("Video codec");
                 ui.horizontal(|ui| {
                     let cur = s.video_codec.clone().unwrap_or_else(|| "auto".into());
-                    for (v, label) in [("auto", "Auto"), ("h264", "H.264"), ("mpeg2", "MPEG-2")] {
+                    for (v, label) in [("auto", "Auto"), ("h264", "H.264"), ("mpeg2", "MPEG-2"), ("hevc", "HEVC"), ("copy", "Copy (no re-encode)")] {
                         if ui.selectable_label(cur == v, label).on_hover_text(match v {
                             "auto" => "H.264 if ffmpeg has x264, otherwise MPEG-2",
                             "h264" => "Best quality per bit (needs x264)",
+                            "hevc" => "H.265 (needs x265). Only DVB-T2-era tuners decode it, and it uses several times the CPU of H.264",
+                            "copy" => "Pass the source's video through untouched: almost no CPU. Best for channels from another DVB mux (TVHeadend). Resolution and frame rate stay as the source's.",
                             _ => "Works with any ffmpeg and every DVB-T tuner",
                         }).clicked() {
                             s.video_codec = if v == "auto" { None } else { Some(v.into()) };
@@ -664,6 +723,13 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
                     }
                 });
                 ui.end_row();
+                if s.video_copy() {
+                    ui.label("");
+                    ui.label(egui::RichText::new("Video passes through as-is (codec, size and frame rate from the source). Set the bitrate above to at least the source's.").weak());
+                    ui.end_row();
+                }
+            }
+            if has_video && !s.video_copy() {
                 ui.label("Resolution");
                 ui.horizontal(|ui| {
                     let auto = if s.kind == Kind::Hd { "auto (1920x1080)" } else { "auto (720x576)" };
@@ -691,7 +757,11 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
                 ui.horizontal(|ui| {
                     let cur = s.fps.unwrap_or(25);
                     for f in [25, 50] {
-                        if ui.selectable_label(cur == f, format!("{f} fps")).clicked() {
+                        if ui
+                            .selectable_label(cur == f, format!("{f} fps"))
+                            .on_hover_text(if f == 50 { "Smoother motion, roughly double the CPU" } else { "Standard for SD; lowest CPU" })
+                            .clicked()
+                        {
                             s.fps = if f == 25 { None } else { Some(f) };
                             ch = true;
                         }
@@ -710,7 +780,7 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
                 });
                 ui.end_row();
                 if s.video_codec.as_deref() != Some("mpeg2") {
-                    ui.label("x264 speed");
+                    ui.label("Encoder speed");
                     let cur = s.x264_preset.clone().unwrap_or_else(|| "veryfast".into());
                     egui::ComboBox::new("preset", "").selected_text(cur.clone()).show_ui(ui, |ui| {
                         for p in X264_PRESETS {
@@ -744,6 +814,7 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
                     let label = match a {
                         "mp2" => "MP2",
                         "aac" => "AAC",
+                        "copy" => "Copy",
                         _ => "AC-3",
                     };
                     if ui.selectable_label(cur == a, label).clicked() {

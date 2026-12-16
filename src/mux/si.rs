@@ -100,6 +100,7 @@ pub struct ServiceInfo {
     pub name: String,
     pub provider: String,
     pub lcn: u16,
+    pub visible: bool,
 }
 
 pub struct MuxInfo {
@@ -110,6 +111,8 @@ pub struct MuxInfo {
     pub frequency_hz: u64,
     pub services: Vec<ServiceInfo>,
     pub params: Params,
+    /// private_data_specifier for the LCN descriptor (None: no LCN descriptor)
+    pub lcn_pds: Option<u32>,
     /// version_number of PAT/SDT/NIT, bumped whenever the line-up changes
     pub version: u8,
 }
@@ -175,14 +178,17 @@ pub fn nit(m: &MuxInfo) -> Vec<u8> {
     t.push((0 << 5) | (p.guard.tps() << 3) | (tm << 1));
     t.extend_from_slice(&[0xff; 4]);
     td.extend(descriptor(0x5a, &t));
-    // private_data_specifier (EACEM) + logical_channel_descriptor (0x83)
-    td.extend(descriptor(0x5f, &0x0000_0028u32.to_be_bytes()));
-    let mut lcn = Vec::new();
-    for s in &m.services {
-        lcn.extend_from_slice(&s.service_id.to_be_bytes());
-        lcn.extend_from_slice(&(0xfc00u16 | (s.lcn & 0x03ff)).to_be_bytes());
+    // private_data_specifier + logical_channel_descriptor (0x83; same layout for EACEM, DTG, NorDig v1)
+    if let Some(pds) = m.lcn_pds {
+        td.extend(descriptor(0x5f, &pds.to_be_bytes()));
+        let mut lcn = Vec::new();
+        for s in &m.services {
+            lcn.extend_from_slice(&s.service_id.to_be_bytes());
+            let visible = if s.visible { 0x8000 } else { 0 };
+            lcn.extend_from_slice(&(visible | 0x7c00u16 | (s.lcn & 0x03ff)).to_be_bytes());
+        }
+        td.extend(descriptor(0x83, &lcn));
     }
-    td.extend(descriptor(0x83, &lcn));
 
     let mut ts = Vec::new();
     ts.extend_from_slice(&m.tsid.to_be_bytes());
@@ -231,7 +237,8 @@ mod tests {
             network_id: 0xff01,
             network_name: "Net".into(),
             frequency_hz: 506_000_000,
-            services: vec![ServiceInfo { service_id: 0x101, pmt_pid: 0x1000, service_type: 0x16, name: "Café TV".into(), provider: "P".into(), lcn: 1 }],
+            services: vec![ServiceInfo { service_id: 0x101, pmt_pid: 0x1000, service_type: 0x16, name: "Café TV".into(), provider: "P".into(), lcn: 1, visible: true }],
+            lcn_pds: Some(0x28),
             params: Params::default(),
             version: 3,
         };

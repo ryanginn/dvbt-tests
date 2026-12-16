@@ -201,7 +201,7 @@ fn cmd_plan(config: &PathBuf) -> Result<()> {
     let p = cfg.params()?;
     let ff = mux::probe_ffmpeg()?;
     println!("ffmpeg: {}", ff.summary());
-    let planned = mux::config::plan(&cfg, p.ts_bitrate(), base_dir(config).as_deref(), ff.codec())?;
+    let planned = mux::config::plan(&cfg, p.ts_bitrate(), base_dir(config).as_deref(), ff.encoders())?;
     println!(
         "Multiplex: {} {} {} GI {} on {:.3} MHz ({} MHz) -> {:.3} Mbit/s payload",
         cfg.transmitter.mode,

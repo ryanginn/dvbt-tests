@@ -15,7 +15,7 @@ oversample = 1               # 2 = cleaner spectrum, needs ~37 MB/s over USB
 [network]
 network_name = "Home DVB-T"
 provider = "Home"
-original_network_id = 0xff01 # private-use range
+original_network_id = 0x2174 # DVB-T Ireland (0x2000 + ISO 3166 code 372); UK is 0x233a
 network_id = 0xff01
 transport_stream_id = 1
 
@@ -25,6 +25,7 @@ lcn = 1
 kind = "tv"
 source = "test"
 video_kbps = 2500
+teletext = "teletext"   # folder of .tti pages, relative to this file
 
 [[service]]
 name = "Test HD"

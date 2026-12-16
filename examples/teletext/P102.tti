@@ -1,0 +1,10 @@
+DE,about
+PN,10200
+SC,0000
+PS,8000
+CT,8,T
+OL,1,B]DM   ABOUT
+OL,3,GDVB-T modulator and multiplexer
+OL,4,Gwritten in Rust, transmitting with
+OL,5,Ga HackRF One.
+FL,100,101,100,100,100,100

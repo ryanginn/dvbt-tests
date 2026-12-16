@@ -66,6 +66,29 @@ pub struct Network {
     pub network_name: String,
     #[serde(default = "d_prov")]
     pub provider: String,
+    /// how channel numbers are signalled in the NIT: "eacem" (default: most European TVs,
+    /// Ireland), "uk" (Freeview / DTG), "nordig" (Nordic countries) or "none"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lcn_style: Option<String>,
+}
+
+pub const LCN_STYLES: [(&str, &str); 4] = [
+    ("eacem", "EACEM / EICTA (most European TVs)"),
+    ("uk", "UK Freeview (DTG)"),
+    ("nordig", "NorDig"),
+    ("none", "None (receiver numbers channels itself)"),
+];
+
+impl Network {
+    /// private_data_specifier for the LCN descriptor, None = no LCNs
+    pub fn lcn_pds(&self) -> Option<u32> {
+        match self.lcn_style.as_deref() {
+            Some("uk") => Some(0x0000_233a),
+            Some("nordig") => Some(0x0000_0029),
+            Some("none") => None,
+            _ => Some(0x0000_0028),
+        }
+    }
 }
 fn d_nid() -> u16 { 0xff01 }
 fn d_tsid() -> u16 { 1 }
@@ -73,7 +96,14 @@ fn d_nname() -> String { "Home DVB-T".into() }
 fn d_prov() -> String { "dvbt-tx".into() }
 impl Default for Network {
     fn default() -> Self {
-        Network { network_id: d_nid(), original_network_id: d_nid(), transport_stream_id: d_tsid(), network_name: d_nname(), provider: d_prov() }
+        Network {
+            network_id: d_nid(),
+            original_network_id: d_nid(),
+            transport_stream_id: d_tsid(),
+            network_name: d_nname(),
+            provider: d_prov(),
+            lcn_style: None,
+        }
     }
 }
 
@@ -93,6 +123,15 @@ pub enum Kind {
 pub struct Service {
     pub name: String,
     pub lcn: u16,
+    /// provider name shown by receivers (default: the network's provider)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// folder of .tti teletext pages (wxTED / edit.tf / VBIT format) sent with this channel
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teletext: Option<String>,
+    /// hide from the receiver's channel list (still tunable by number on most TVs)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     #[serde(default = "d_kind")]
     pub kind: Kind,
     /// URL or file: http(s) TS (e.g. TVHeadend /stream/channel/...), rtmp://, .m3u8 HLS,
@@ -121,7 +160,8 @@ pub struct Service {
     /// extra ffmpeg args placed before -i
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_args: Vec<String>,
-    /// "auto" (H.264 if ffmpeg has libx264, else MPEG-2), "h264" or "mpeg2"
+    /// "auto" (H.264 if ffmpeg has libx264, else MPEG-2), "h264", "mpeg2", or "copy"
+    /// (pass the source's video through untouched: almost no CPU, for DVB sources such as TVHeadend)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_codec: Option<String>,
     /// WIDTHxHEIGHT, e.g. "720x576", "1280x720", "1920x1080" (default: by kind)
@@ -133,7 +173,7 @@ pub struct Service {
     /// display aspect "16:9" (default) or "4:3"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect: Option<String>,
-    /// "mp2" (default), "aac" or "ac3"
+    /// "mp2" (default), "aac", "ac3" or "copy" (pass the source's audio through)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_codec: Option<String>,
     /// x264 speed preset: ultrafast, superfast, veryfast (default), faster, fast, medium
@@ -145,7 +185,7 @@ pub struct Service {
 }
 
 pub const RESOLUTIONS: [&str; 6] = ["720x576", "544x576", "1024x576", "1280x720", "1440x1080", "1920x1080"];
-pub const AUDIO_CODECS: [&str; 3] = ["mp2", "aac", "ac3"];
+pub const AUDIO_CODECS: [&str; 4] = ["mp2", "aac", "ac3", "copy"];
 pub const X264_PRESETS: [&str; 6] = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium"];
 
 impl Service {
@@ -167,8 +207,13 @@ impl Service {
         match self.audio_codec.as_deref() {
             Some("aac") => "aac",
             Some("ac3") => "ac3",
+            Some("copy") => "copy",
             _ => "mp2",
         }
+    }
+    /// Video is passed through without re-encoding.
+    pub fn video_copy(&self) -> bool {
+        self.video_codec.as_deref() == Some("copy") && self.slides.is_none() && self.source != "test"
     }
 }
 fn d_kind() -> Kind { Kind::Tv }
@@ -228,6 +273,23 @@ pub enum VideoCodec {
     H264,
     /// MPEG-2 (built into every ffmpeg; every DVB-T tuner decodes it)
     Mpeg2,
+    /// HEVC / H.265 via libx265 (DVB-T2-era tuners only; several times the CPU of H.264)
+    Hevc,
+}
+
+/// Which software video encoders the ffmpeg in use has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Encoders {
+    pub x264: bool,
+    pub x265: bool,
+}
+
+impl Encoders {
+    pub const ALL: Encoders = Encoders { x264: true, x265: true };
+    /// codec for channels left on "auto"
+    pub fn default_codec(&self) -> VideoCodec {
+        if self.x264 { VideoCodec::H264 } else { VideoCodec::Mpeg2 }
+    }
 }
 
 /// A fully planned service: ids, pids, bitrates, ffmpeg arguments.
@@ -235,6 +297,8 @@ pub enum VideoCodec {
 pub struct Planned {
     pub name: String,
     pub lcn: u16,
+    pub provider: Option<String>,
+    pub visible: bool,
     pub service_id: u16,
     pub pmt_pid: u16,
     pub es_pid: u16,
@@ -243,6 +307,11 @@ pub struct Planned {
     pub audio_kbps: u32,
     pub mux_bps: u32,
     pub ffmpeg_args: Vec<String>,
+    /// video passed through: the remux reads the real codec from the encoder's PMT
+    pub copy: bool,
+    /// teletext folder (resolved) and its PID
+    pub teletext: Option<(std::path::PathBuf, u16)>,
+    pub hd: bool,
 }
 
 fn is_local(src: &str) -> bool {
@@ -251,13 +320,13 @@ fn is_local(src: &str) -> bool {
 
 /// Bitrate plan only (no side effects): used by the GUI on every frame.
 pub fn plan_rates(cfg: &Config, payload_bps: f64) -> Result<Vec<Planned>> {
-    plan_inner(cfg, payload_bps, None, false, VideoCodec::H264)
+    plan_inner(cfg, payload_bps, None, false, Encoders::ALL)
 }
 
 /// Full plan including ffmpeg arguments. Relative paths in sources/slides are
 /// resolved against `base_dir` (the folder of the config file).
-pub fn plan(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, codec: VideoCodec) -> Result<Vec<Planned>> {
-    plan_inner(cfg, payload_bps, base_dir, true, codec)
+pub fn plan(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, enc: Encoders) -> Result<Vec<Planned>> {
+    plan_inner(cfg, payload_bps, base_dir, true, enc)
 }
 
 fn resolve(base: Option<&Path>, p: &str) -> String {
@@ -267,13 +336,13 @@ fn resolve(base: Option<&Path>, p: &str) -> String {
     }
 }
 
-fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_args: bool, codec: VideoCodec) -> Result<Vec<Planned>> {
+fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_args: bool, enc: Encoders) -> Result<Vec<Planned>> {
     // budget: payload minus SI allowance, minus 2% safety
     let budget = payload_bps * 0.98 - 60_000.0;
     let fixed: f64 = cfg
         .services
         .iter()
-        .map(|s| s.video_kbps.unwrap_or(0) as f64 + s.audio_kbps as f64)
+        .map(|s| s.video_kbps.unwrap_or(0) as f64 + s.audio_kbps as f64 + if has_teletext(s) { TELETEXT_KBPS / 1.10 } else { 0.0 })
         .sum::<f64>()
         * 1000.0;
     let auto_video: Vec<usize> = cfg
@@ -286,8 +355,9 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
     let overhead = 1.10;
     let per_service_fixed = 40_000.0;
     let n = cfg.services.len() as f64;
-    let spare = budget / overhead - fixed - n * per_service_fixed / overhead;
-    let auto_each = if auto_video.is_empty() { 0.0 } else { spare / auto_video.len() as f64 / 1000.0 };
+    // each channel's mux rate is rounded up to a whole kbit/s below: keep 1 kbit/s per channel for that
+    let spare = budget / overhead - fixed - n * (per_service_fixed + 1000.0) / overhead;
+    let auto_each = if auto_video.is_empty() { 0.0 } else { (spare / auto_video.len() as f64 / 1000.0).floor() };
     if !auto_video.is_empty() && auto_each < 300.0 {
         bail!("not enough capacity: {:.0} kbit/s per auto-rate video service; raise constellation/code rate or set video_kbps", auto_each);
     }
@@ -307,7 +377,7 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         };
         let ak = s.audio_kbps;
         let mux_bps = (((vk + ak) as f64 * 1000.0 * overhead + per_service_fixed) / 1000.0).ceil() as u32 * 1000;
-        total += mux_bps as f64;
+        total += mux_bps as f64 + if has_teletext(s) { TELETEXT_KBPS * 1000.0 } else { 0.0 };
         let service_id = service_id_for(s, i);
         // PIDs follow the service id, so adding/removing/reordering channels never moves a running one
         let slot = service_id as usize % 224;
@@ -320,21 +390,28 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             bail!("{} and {} would share PIDs; give one of them a different service id", o.name, s.name);
         }
         let vcodec = match s.video_codec.as_deref() {
-            Some("h264") if codec == VideoCodec::Mpeg2 => {
+            Some("h264") if !enc.x264 => {
                 bail!("{}: H.264 needs an ffmpeg with libx264 (use the ffmpeg.exe bundled with dvbt-tx), or pick MPEG-2", s.name)
+            }
+            Some("hevc") if !enc.x265 => {
+                bail!("{}: HEVC needs an ffmpeg with libx265 (use the ffmpeg.exe bundled with dvbt-tx), or pick H.264", s.name)
             }
             Some("h264") => VideoCodec::H264,
             Some("mpeg2") => VideoCodec::Mpeg2,
-            _ => codec,
+            Some("hevc") => VideoCodec::Hevc,
+            _ => enc.default_codec(),
         };
+        let copy = has_video && s.video_copy();
         let (w, h) = s.picture_size()?;
-        let hd = h > 576;
+        // for passed-through video the size is the source's; the TV (HD) type marks it HD
+        let hd = if copy { s.kind == Kind::Hd } else { h > 576 };
         let service_type = match (has_video, vcodec, hd) {
-            (false, _, _) => if s.audio_codec_name() == "mp2" { 0x02 } else { 0x0a },
+            (false, _, _) => if matches!(s.audio_codec_name(), "mp2" | "copy") { 0x02 } else { 0x0a },
             (true, VideoCodec::H264, true) => 0x19,
             (true, VideoCodec::H264, false) => 0x16,
             (true, VideoCodec::Mpeg2, true) => 0x11,
             (true, VideoCodec::Mpeg2, false) => 0x01,
+            (true, VideoCodec::Hevc, _) => 0x1f,
         };
 
         let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into(), "-nostdin".into()];
@@ -343,6 +420,7 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             s.source = resolve(base_dir, &s.source);
             s.audio_source = s.audio_source.as_deref().map(|x| resolve(base_dir, x));
             s.slides = s.slides.as_deref().map(|x| resolve(base_dir, x));
+            s.teletext = s.teletext.as_deref().map(|x| resolve(base_dir, x));
             s
         };
         let push = |a: &mut Vec<String>, xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
@@ -373,20 +451,25 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
                 audio_input = 1;
             }
         }
-        if has_video {
+        if copy {
+            push(&mut a, &["-map", "0:v:0", "-c:v", "copy"]);
+        } else if has_video {
             push(&mut a, &["-map", "0:v:0"]);
-            // normalise to square pixels, fit into the display raster (16:9 or 4:3), then scale to
-            // the coded size; the sample aspect ratio makes non-square sizes (720x576 etc.) display right
             let (aw, ah) = if s.aspect.as_deref() == Some("4:3") { (4u32, 3u32) } else { (16, 9) };
-            let dh = h;
-            let dw = ((h * aw / ah) + 1) & !1;
             let (sn, sd) = {
                 let (n, d) = (aw * h, ah * w);
                 let g = gcd(n, d);
                 (n / g, d / g)
             };
+            // One resize pass: fit the source's display shape (dar, which includes its pixel
+            // aspect) into the WxH raster of the chosen display aspect, then pad. Deinterlace only
+            // frames flagged interlaced, and only into the frames we keep (send_frame at 25 fps),
+            // and drop surplus frames before resizing so no work is wasted on them.
+            let deint = if fps == 50 { "send_field" } else { "send_frame" };
             let vf = format!(
-                "bwdif=deint=interlaced,scale='trunc(iw*sar/2)*2':ih,setsar=1,scale={dw}:{dh}:force_original_aspect_ratio=decrease,pad={dw}:{dh}:(ow-iw)/2:(oh-ih)/2,scale={w}:{h},setsar={sn}/{sd},fps={fps},format=yuv420p"
+                "bwdif=mode={deint}:deint=interlaced,fps={fps},\
+                 scale=w='2*trunc({w}*min(1\\,dar/({aw}/{ah}))/2)':h='2*trunc({h}*min(1\\,({aw}/{ah})/dar)/2)',\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar={sn}/{sd},format=yuv420p"
             );
             let vb = format!("{vk}k");
             push(&mut a, &["-vf", &vf]);
@@ -397,7 +480,20 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
                     let gop = s.gop.unwrap_or(2 * fps).to_string();
                     push(&mut a, &["-c:v", "libx264", "-preset", preset, "-profile:v", "high", "-level:v", level]);
                     push(&mut a, &["-b:v", &vb, "-minrate", &vb, "-maxrate", &vb, "-bufsize", &format!("{}k", vk)]);
-                    push(&mut a, &["-x264-params", "nal-hrd=cbr:force-cfr=1", "-g", &gop, "-bf", "2"]);
+                    // rc-lookahead 20 (instead of 30-60) keeps memory and latency down at no visible cost
+                    push(&mut a, &["-x264-params", "nal-hrd=cbr:force-cfr=1:rc-lookahead=20", "-g", &gop, "-bf", "2"]);
+                }
+                VideoCodec::Hevc => {
+                    let level = if h > 720 || fps > 25 && h > 576 { "4.1" } else { "3.1" };
+                    let preset = s.x264_preset.as_deref().filter(|p| X264_PRESETS.contains(p)).unwrap_or("veryfast");
+                    let gop = s.gop.unwrap_or(2 * fps);
+                    push(&mut a, &["-c:v", "libx265", "-preset", preset, "-profile:v", "main", "-b:v", &vb]);
+                    // CBR with HRD, headers on every keyframe so receivers can join mid-stream
+                    let params = format!(
+                        "vbv-maxrate={vk}:vbv-bufsize={vk}:strict-cbr=1:hrd=1:repeat-headers=1:aud=1:level-idc={level}:\
+                         keyint={gop}:min-keyint={gop}:no-scenecut=1:no-open-gop=1:bframes=3:rc-lookahead=20:log-level=error"
+                    );
+                    push(&mut a, &["-x265-params", &params]);
                 }
                 VideoCodec::Mpeg2 => {
                     // VBV limits: MP@ML 1835008 bit, MP@HL 9781248 bit
@@ -410,7 +506,11 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             push(&mut a, &["-aspect", if aw == 4 { "4:3" } else { "16:9" }]);
         }
         push(&mut a, &["-map", &format!("{audio_input}:a:{}", s.audio_track)]);
-        push(&mut a, &["-c:a", s.audio_codec_name(), "-b:a", &format!("{ak}k"), "-ar", "48000", "-ac", "2"]);
+        if s.audio_codec_name() == "copy" {
+            push(&mut a, &["-c:a", "copy"]);
+        } else {
+            push(&mut a, &["-c:a", s.audio_codec_name(), "-b:a", &format!("{ak}k"), "-ar", "48000", "-ac", "2"]);
+        }
         push(&mut a, &["-f", "mpegts", "-muxrate", &mux_bps.to_string()]);
         push(&mut a, &["-mpegts_service_id", &service_id.to_string()]);
         push(&mut a, &["-mpegts_pmt_start_pid", &pmt_pid.to_string(), "-mpegts_start_pid", &es_pid.to_string()]);
@@ -421,6 +521,8 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         out.push(Planned {
             name: s.name.clone(),
             lcn: s.lcn,
+            provider: s.provider.clone().filter(|p| !p.trim().is_empty()),
+            visible: !s.hidden,
             service_id,
             pmt_pid,
             es_pid,
@@ -429,11 +531,14 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             audio_kbps: ak,
             mux_bps,
             ffmpeg_args: if build_args { a } else { Vec::new() },
+            copy,
+            hd,
+            teletext: s.teletext.as_ref().filter(|_| has_teletext(s)).map(|d| (std::path::PathBuf::from(d), es_pid + 0x0e)),
         });
     }
     if total > budget {
         bail!(
-            "services need {:.2} Mbit/s but the multiplex carries {:.2} Mbit/s; lower video_kbps or change modulation",
+            "services need {:.3} Mbit/s but the multiplex has {:.3} Mbit/s for them; lower video bitrates or change modulation",
             total / 1e6,
             budget / 1e6
         );
@@ -460,6 +565,13 @@ fn add_input(a: &mut Vec<String>, s: &Service, src: &str) {
     a.extend(s.input_args.iter().cloned());
     a.push("-i".into());
     a.push(src.to_string());
+}
+
+/// Teletext bitrate (TS level) for a channel with a teletext folder.
+pub const TELETEXT_KBPS: f64 = 76.0;
+
+fn has_teletext(s: &Service) -> bool {
+    s.teletext.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false)
 }
 
 fn service_id_for(s: &Service, _i: usize) -> u16 {
