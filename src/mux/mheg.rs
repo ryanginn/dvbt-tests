@@ -356,10 +356,16 @@ fn load_png(path: &Path, max_w: u32, max_h: u32, ffmpeg: &str) -> Result<(Vec<u8
             &format!("scale='min({max_w},iw)':'min({max_h},ih)':force_original_aspect_ratio=decrease,format=rgb24"),
         ])
         .arg(&out)
-        .status()
+        // The Windows GUI build has no console, so stdio cannot be inherited
+        // (that fails with "The request is not supported", os error 50).
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
         .with_context(|| "running ffmpeg to convert an MHEG picture")?;
-    if !st.success() {
-        bail!("ffmpeg could not convert {}", path.display());
+    if !st.status.success() {
+        let err = String::from_utf8_lossy(&st.stderr);
+        bail!("ffmpeg could not convert {}: {}", path.display(), err.trim());
     }
     let d = std::fs::read(&out)?;
     let _ = std::fs::remove_file(&out);
