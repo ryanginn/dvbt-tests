@@ -63,6 +63,34 @@ pub struct Transmitter {
     /// 1 or 2 (2 = interpolate to 2x sample rate, cleaner spectrum)
     #[serde(default = "d_os")]
     pub oversample: u32,
+    /// "dvbt" (default) or "dvbc" (cable: one QAM carrier, needs a TV with a DVB-C tuner)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    /// DVB-C: 16, 64, 128 or 256 (default 256)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qam: Option<u32>,
+    /// DVB-C symbol rate in ksym/s (default 6952, the most an 8 MHz channel takes)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_rate_ksym: Option<u32>,
+}
+
+impl Transmitter {
+    pub fn is_cable(&self) -> bool {
+        self.system.as_deref().map(|s| s.eq_ignore_ascii_case("dvbc") || s.eq_ignore_ascii_case("dvb-c")).unwrap_or(false)
+    }
+}
+
+/// DVB-C parameters: QAM order, symbol rate (ksym/s); oversample 1 = 2 samples per symbol,
+/// 2 = 2.5 (cleaner spectrum; DVB-C is too wide for a further 2x on the HackRF).
+pub fn cable_params(qam: u32, symbol_rate_ksym: u32, oversample: u32) -> Result<crate::dvbt::params::Cable> {
+    if !crate::dvbt::params::CABLE_QAMS.contains(&qam) {
+        bail!("DVB-C QAM must be 16, 64, 128 or 256");
+    }
+    if !(1000..=7200).contains(&symbol_rate_ksym) {
+        bail!("DVB-C symbol rate must be 1000-7200 ksym/s (6952 fills an 8 MHz channel)");
+    }
+    let (l, m) = if oversample == 2 { (5, 2) } else { (2, 1) };
+    Ok(crate::dvbt::params::Cable { qam, symbol_rate: symbol_rate_ksym as f64 * 1000.0, l, m })
 }
 fn d_bw() -> u32 { 8 }
 fn d_mode() -> String { "8k".into() }
@@ -321,6 +349,9 @@ video_kbps = 2500
     /// its own frequency, transport stream id and channels.
     pub fn second_config(&self) -> Option<Config> {
         let m = self.second.as_ref()?;
+        if self.transmitter.is_cable() {
+            return None;
+        }
         let mut c = self.first();
         c.transmitter.frequency_mhz = m.frequency_mhz;
         if let Some(n) = &m.network {
@@ -334,6 +365,10 @@ video_kbps = 2500
     /// For two multiplexes: (HackRF centre frequency in Hz, true if the first is the lower).
     pub fn dual(&self) -> Result<Option<(u64, bool)>> {
         let Some(m) = &self.second else { return Ok(None) };
+        if self.transmitter.is_cable() {
+            // two multiplexes are DVB-T only: with DVB-C the second is kept but not sent
+            return Ok(None);
+        }
         let (f1, f2, bw) = (self.transmitter.frequency_mhz, m.frequency_mhz, self.transmitter.bandwidth_mhz as f64);
         if ((f2 - f1).abs() - bw).abs() > 0.001 {
             bail!("the second multiplex must be on the channel right next to the first ({:.3} or {:.3} MHz)", f1 - bw, f1 + bw);
@@ -362,6 +397,7 @@ video_kbps = 2500
             guard: Guard::parse(&t.guard)?,
             bandwidth: Bandwidth::parse_mhz(t.bandwidth_mhz)?,
             cell_id: t.cell_id,
+            cable: if t.is_cable() { Some(cable_params(t.qam.unwrap_or(256), t.symbol_rate_ksym.unwrap_or(6952), t.oversample)?) } else { None },
         })
     }
 }

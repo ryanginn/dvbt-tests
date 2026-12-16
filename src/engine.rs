@@ -239,13 +239,22 @@ impl Transmit {
         if rf.oversample != 1 && rf.oversample != 2 {
             bail!("oversample must be 1 or 2");
         }
-        let os = if rf.dual.is_some() { 2 } else { rf.oversample };
+        // DVB-C: the modulator already produces the final rate (oversample picks 2 or 2.5 samples per symbol)
+        let os = if p.cable.is_some() { 1 } else if rf.dual.is_some() { 2 } else { rf.oversample };
         let sr = p.sample_rate() * os as f64;
         let sink = match iq_out {
             Some(path) => Sink::File(open_out(&path)?, Pacer { start: Instant::now() }, pace),
             None => {
                 let h = HackRf::open(serial.as_deref())?;
                 let bb = match (p.bandwidth.mhz(), rf.dual.is_some()) {
+                    _ if p.cable.is_some() => {
+                        // smallest MAX2837 filter setting that passes the whole cable channel
+                        let need = p.cable.as_ref().unwrap().bandwidth_hz();
+                        [1_750_000u32, 2_500_000, 3_500_000, 5_000_000, 5_500_000, 6_000_000, 7_000_000, 8_000_000, 9_000_000, 10_000_000, 12_000_000, 14_000_000]
+                            .into_iter()
+                            .find(|&f| f as f64 >= need * 0.999)
+                            .unwrap_or(14_000_000)
+                    }
                     (8, false) => 8_000_000,
                     (7, false) => 7_000_000,
                     (_, false) => 6_000_000,

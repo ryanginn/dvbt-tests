@@ -11,6 +11,7 @@ TVHeadend / HLS / DASH (.mpd) / RTMP / files / slides ──ffmpeg──► CBR 
 ## What has been verified
 
 - **Modulator matches the reference.** Output agrees with GNU Radio's `gr-dtv` DVB-T transmitter sample for sample (correlation > 0.99999 on every OFDM symbol). That transmitter is known to be received by real TVs. Checked for 2k/8k, QPSK/16QAM/64QAM, all code rates and all guard intervals (`tools/oracle/`).
+- **DVB-C checked against the standard.** The 16/64/256-QAM bit layouts and the 128-QAM table come from EN 300 429 figures 7 and 8. A loopback test decodes every QAM order at every 90° rotation, which only works if the differential coding matches the standard's rotation rule. A separate numpy receiver decoded the program's own 8-bit IQ (256-QAM, 39.6 dB MER) back to a playable transport stream, with 0 continuity errors.
 - **Loopback.** A test receiver in `src/dvbt/rx.rs` decodes the transmitter's 8-bit IQ back to a transport stream identical to the input, for all 30 mode/constellation/rate combinations.
 - **Mux quality.** PCR accuracy is within 0.2 µs (the DVB limit is 0.5 µs) and there are zero continuity errors.
 - **Full chain.** Channels built from feeds → mux → modulator → IQ → test receiver → all 3 test channels decode (`decoded_channels.png`).
@@ -68,6 +69,7 @@ Transmitter settings:
 - **Modulation.** `mode`, `constellation`, `code_rate` and `guard` set the payload. `dvbt-tx rates` prints the whole table. The default 8k/64QAM/2/3/1/32 gives 24.13 Mbit/s.
 - **Level.** `tx_gain_db` (HackRF TX VGA, 0–47) and `amp`. `iq_rms` is the digital level (22 is about 1e-7 clipping).
 - **Spectrum.** `oversample = 2` gives a cleaner spectrum (DAC images about −41 dB) at twice the USB rate.
+- **DVB-C (cable).** `system = "dvbc"` sends one QAM carrier (EN 300 429) for a TV's cable tuner instead of DVB-T. Set `qam` (16, 64, 128 or 256; default 256) and `symbol_rate_ksym` (default 6952, which fills an 8 MHz channel). 256-QAM at 6952 carries 51.25 Mbit/s, about twice DVB-T; `dvbt-tx rates` lists the rest. Same channels, teletext, MHEG and guide; the NIT carries a cable delivery descriptor, so a network scan finds the multiplex. On the TV, scan in Cable mode with the frequency and symbol rate. With `oversample = 1` it sends 2 samples per symbol (13.9 MS/s); with `oversample = 2`, 2.5 (17.4 MS/s, cleaner spectrum). Connect through coax and attenuators: this is for cable inputs, not an aerial. A `[second]` multiplex is not sent in DVB-C mode. (DVB-C2, the ~80 Mbit/s successor, is not supported; hardly any TVs receive it.)
 
 ## How the mux works
 

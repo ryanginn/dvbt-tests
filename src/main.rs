@@ -86,8 +86,14 @@ enum Cmd {
         /// then the middle between them); both files are read in step
         #[arg(long)]
         second: Option<String>,
+        /// DVB-C instead of DVB-T, with this QAM order (16, 64, 128, 256); the DVB-T options are then ignored
+        #[arg(long)]
+        cable_qam: Option<u32>,
+        /// DVB-C symbol rate in ksym/s
+        #[arg(long, default_value_t = 6952)]
+        symbol_rate: u32,
     },
-    /// Print payload bitrates for all DVB-T parameter combinations.
+    /// Print payload bitrates for all DVB-T parameter combinations (and DVB-C).
     Rates {
         #[arg(long, default_value_t = 8)]
         bandwidth_mhz: u32,
@@ -145,7 +151,7 @@ fn main() -> Result<()> {
         }
         Cmd::Modulate {
             input, mode, constellation, code_rate, guard, bandwidth_mhz, r#loop, iq_out, format,
-            frequency_mhz, tx_gain_db, amp, iq_rms, oversample, second,
+            frequency_mhz, tx_gain_db, amp, iq_rms, oversample, second, cable_qam, symbol_rate,
         } => {
             let p = Params {
                 mode: Mode::parse(&mode)?,
@@ -154,7 +160,11 @@ fn main() -> Result<()> {
                 guard: Guard::parse(&guard)?,
                 bandwidth: Bandwidth::parse_mhz(bandwidth_mhz)?,
                 cell_id: None,
+                cable: cable_qam.map(|q| mux::config::cable_params(q, symbol_rate, oversample)).transpose()?,
             };
+            if p.cable.is_some() && second.is_some() {
+                anyhow::bail!("--second is for DVB-T only");
+            }
             let rf = Rf { freq_hz: (frequency_mhz * 1e6) as u64, tx_gain_db, amp, iq_rms, oversample, dual: second.as_ref().map(|_| true) };
             match second {
                 Some(second) => cmd_modulate_two(&p, &input, &second, iq_out, &format, &rf, stop),
@@ -179,6 +189,17 @@ fn main() -> Result<()> {
                     }
                     println!();
                 }
+            }
+            println!();
+            println!("DVB-C (roll-off 0.15)");
+            println!("{:<8} {:>10} {:>10} {:>10}", "qam", "6900 ks/s", "6952 ks/s", "5217 ks/s");
+            for q in dvbt_tx::dvbt::params::CABLE_QAMS {
+                print!("{:<8}", format!("{q}-QAM"));
+                for sr in [6900, 6952, 5217] {
+                    let p = Params { cable: Some(mux::config::cable_params(q, sr, 1)?), ..Default::default() };
+                    print!(" {:>10.3}", p.ts_bitrate() / 1e6);
+                }
+                println!();
             }
             Ok(())
         }
@@ -210,16 +231,26 @@ fn cmd_plan(config: &PathBuf) -> Result<()> {
     let ff = mux::probe_ffmpeg()?;
     println!("ffmpeg: {}", ff.summary());
     let planned = mux::config::plan(&cfg, p.ts_bitrate(), base_dir(config).as_deref(), ff.encoders())?;
-    println!(
-        "Multiplex: {} {} {} GI {} on {:.3} MHz ({} MHz) -> {:.3} Mbit/s payload",
-        cfg.transmitter.mode,
-        cfg.transmitter.constellation,
-        cfg.transmitter.code_rate,
-        cfg.transmitter.guard,
-        cfg.transmitter.frequency_mhz,
-        cfg.transmitter.bandwidth_mhz,
-        p.ts_bitrate() / 1e6
-    );
+    match &p.cable {
+        Some(c) => println!(
+            "Multiplex: DVB-C {}-QAM {:.0} ksym/s on {:.3} MHz ({:.2} MHz wide) -> {:.3} Mbit/s payload",
+            c.qam,
+            c.symbol_rate / 1e3,
+            cfg.transmitter.frequency_mhz,
+            c.bandwidth_hz() / 1e6,
+            p.ts_bitrate() / 1e6
+        ),
+        None => println!(
+            "Multiplex: DVB-T {} {} {} GI {} on {:.3} MHz ({} MHz) -> {:.3} Mbit/s payload",
+            cfg.transmitter.mode,
+            cfg.transmitter.constellation,
+            cfg.transmitter.code_rate,
+            cfg.transmitter.guard,
+            cfg.transmitter.frequency_mhz,
+            cfg.transmitter.bandwidth_mhz,
+            p.ts_bitrate() / 1e6
+        ),
+    }
     let mut total = 0;
     for s in &planned {
         total += s.mux_bps;

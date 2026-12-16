@@ -10,6 +10,10 @@ guard = "1/32"               # -> 24.13 Mbit/s payload
 tx_gain_db = 10              # HackRF TX VGA 0-47 dB; cabled into a tuner, keep it low
 amp = false                  # +14 dB amp: never needed over coax
 iq_rms = 22.0
+# DVB-C (cable) instead: one 256-QAM carrier, 51.25 Mbit/s. The DVB-T settings above are then ignored.
+# system = "dvbc"
+# qam = 256                  # 16, 64, 128 or 256
+# symbol_rate_ksym = 6952    # 6952 fills 8 MHz; 6900 is common on cable networks
 oversample = 1               # 2 = cleaner spectrum, needs ~37 MB/s over USB
 
 [network]

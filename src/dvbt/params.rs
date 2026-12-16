@@ -48,6 +48,32 @@ pub struct Params {
     pub bandwidth: Bandwidth,
     /// Cell id signalled in TPS (None = not signalled).
     pub cell_id: Option<u16>,
+    /// DVB-C instead of DVB-T (the OFDM fields above are then unused)
+    pub cable: Option<Cable>,
+}
+
+/// DVB-C (EN 300 429) settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cable {
+    /// 16, 64, 128 or 256
+    pub qam: u32,
+    /// symbols per second
+    pub symbol_rate: f64,
+    /// output samples per symbol = l / m
+    pub l: usize,
+    pub m: usize,
+}
+
+pub const CABLE_QAMS: [u32; 4] = [16, 64, 128, 256];
+
+impl Cable {
+    pub fn bits(&self) -> u32 {
+        (self.qam as f64).log2() as u32
+    }
+    /// occupied bandwidth (roll-off 0.15)
+    pub fn bandwidth_hz(&self) -> f64 {
+        self.symbol_rate * 1.15
+    }
 }
 
 impl Default for Params {
@@ -59,6 +85,7 @@ impl Default for Params {
             guard: Guard::G1_32,
             bandwidth: Bandwidth::Mhz8,
             cell_id: None,
+            cable: None,
         }
     }
 }
@@ -211,6 +238,9 @@ impl Params {
     }
     /// Complex sample rate in Hz: 8/7 * bandwidth (64/7 MHz for 8 MHz).
     pub fn sample_rate(&self) -> f64 {
+        if let Some(c) = &self.cable {
+            return c.symbol_rate * c.l as f64 / c.m as f64;
+        }
         8.0e6 * self.bandwidth.mhz() as f64 / 7.0
     }
     /// Coded bits per OFDM symbol.
@@ -219,6 +249,9 @@ impl Params {
     }
     /// Useful TS bitrate in bit/s (the rate the input mux must run at).
     pub fn ts_bitrate(&self) -> f64 {
+        if let Some(c) = &self.cable {
+            return c.symbol_rate * c.bits() as f64 * 188.0 / 204.0;
+        }
         let (n, d) = self.code_rate.ratio();
         let bits_per_sym = self.bits_per_symbol() as f64 * n as f64 / d as f64 * 188.0 / 204.0;
         bits_per_sym * self.sample_rate() / self.symbol_len() as f64

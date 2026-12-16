@@ -203,20 +203,38 @@ fn nit_ts_descriptors(m: &MuxInfo, o: &OtherTs) -> Vec<u8> {
         sl.push(*st);
     }
     td.extend(descriptor(0x41, &sl));
-    // terrestrial_delivery_system_descriptor
-    let mut t = Vec::new();
-    t.extend_from_slice(&((o.frequency_hz / 10) as u32).to_be_bytes());
-    let bw = match p.bandwidth.mhz() {
-        8 => 0,
-        7 => 1,
-        _ => 2,
-    };
-    t.push((bw << 5) | 0b1_1_1_11); // priority HP, no time slicing, no MPE-FEC, reserved
-    t.push((p.constellation.tps() << 6) | (0 << 3) | p.code_rate.tps());
-    let tm = if p.mode == crate::dvbt::params::Mode::K8 { 1 } else { 0 };
-    t.push((0 << 5) | (p.guard.tps() << 3) | (tm << 1));
-    t.extend_from_slice(&[0xff; 4]);
-    td.extend(descriptor(0x5a, &t));
+    if let Some(c) = &p.cable {
+        // cable_delivery_system_descriptor: frequency (BCD, 100 Hz units), FEC outer = RS,
+        // modulation, symbol rate (BCD, 100 sym/s units), no inner FEC
+        let mut d = Vec::new();
+        d.extend_from_slice(&(bcd_n(o.frequency_hz / 100, 8) as u32).to_be_bytes());
+        d.extend_from_slice(&[0xff, 0xf2]);
+        d.push(match c.qam {
+            16 => 1,
+            32 => 2,
+            64 => 3,
+            128 => 4,
+            _ => 5,
+        });
+        let sr = bcd_n((c.symbol_rate / 100.0).round() as u64, 7) as u32;
+        d.extend_from_slice(&((sr << 4) | 0xf).to_be_bytes());
+        td.extend(descriptor(0x44, &d));
+    } else {
+        // terrestrial_delivery_system_descriptor
+        let mut t = Vec::new();
+        t.extend_from_slice(&((o.frequency_hz / 10) as u32).to_be_bytes());
+        let bw = match p.bandwidth.mhz() {
+            8 => 0,
+            7 => 1,
+            _ => 2,
+        };
+        t.push((bw << 5) | 0b1_1_1_11); // priority HP, no time slicing, no MPE-FEC, reserved
+        t.push((p.constellation.tps() << 6) | (0 << 3) | p.code_rate.tps());
+        let tm = if p.mode == crate::dvbt::params::Mode::K8 { 1 } else { 0 };
+        t.push((0 << 5) | (p.guard.tps() << 3) | (tm << 1));
+        t.extend_from_slice(&[0xff; 4]);
+        td.extend(descriptor(0x5a, &t));
+    }
     // private_data_specifier + logical_channel_descriptor (0x83; same layout for EACEM, DTG, NorDig v1)
     if let Some(pds) = m.lcn_pds {
         td.extend(descriptor(0x5f, &pds.to_be_bytes()));
@@ -229,6 +247,11 @@ fn nit_ts_descriptors(m: &MuxInfo, o: &OtherTs) -> Vec<u8> {
         td.extend(descriptor(0x83, &lcn));
     }
     td
+}
+
+/// `n` decimal digits of `x` as BCD (most significant first).
+fn bcd_n(x: u64, n: u32) -> u64 {
+    (0..n).rev().fold(0u64, |v, i| (v << 4) | (x / 10u64.pow(i)) % 10)
 }
 
 fn bcd(x: u32) -> u8 {
@@ -348,6 +371,14 @@ mod tests {
         let n2 = nit(&m2);
         assert!(!n2.windows(4).any(|w| w == (514_000_000u32 / 10).to_be_bytes()));
         assert_eq!(crc32_mpeg(&n2), 0);
+        // DVB-C: cable delivery descriptor instead of the terrestrial one
+        let mut mc = m.clone();
+        mc.params.cable = Some(crate::dvbt::params::Cable { qam: 256, symbol_rate: 6_952_000.0, l: 2, m: 1 });
+        let nc = nit(&mc);
+        assert_eq!(crc32_mpeg(&nc), 0);
+        let want = [0x44, 11, 0x05, 0x06, 0x00, 0x00, 0xff, 0xf2, 0x05, 0x00, 0x69, 0x52, 0x0f];
+        assert!(nc.windows(13).any(|w| w == want), "{nc:02x?}");
+        assert!(!nc.windows(1).any(|w| w[0] == 0x5a) || !nc.windows(2).any(|w| w == [0x5a, 11]));
     }
     #[test]
     fn mjd() {

@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 pub struct Modulator {
     pub p: Params,
+    /// DVB-C: everything goes through this instead
+    cable: Option<super::cable::CableMod>,
     scrambler: Scrambler,
     rs: ReedSolomon,
     il: OuterInterleaver,
@@ -33,6 +35,7 @@ impl Modulator {
         let scale = 1.0 / (used * 1.05).sqrt();
         Modulator {
             p: p.clone(),
+            cable: p.cable.as_ref().map(super::cable::CableMod::new),
             scrambler: Scrambler::new(),
             rs: ReedSolomon::new(),
             il: OuterInterleaver::new(false),
@@ -49,6 +52,9 @@ impl Modulator {
 
     /// Feed one TS packet; any completed OFDM symbols are appended to `out`.
     pub fn push_packet(&mut self, pkt: &[u8; 188], out: &mut Vec<Complex32>) {
+        if let Some(c) = self.cable.as_mut() {
+            return c.push_packet(pkt, out);
+        }
         let mut p = *pkt;
         if p[0] != 0x47 {
             p[0] = 0x47;
@@ -136,7 +142,7 @@ fn interp2_taps() -> Vec<f64> {
 }
 
 #[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
     let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
     let (ra, rb) = (ca.remainder(), cb.remainder());

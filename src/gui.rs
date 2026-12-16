@@ -319,8 +319,31 @@ impl App {
 
     fn transmitter_ui(&mut self, ui: &mut egui::Ui) {
         let mut ch = false;
-        let t = &mut self.cfg.transmitter;
         ui.heading("Transmitter");
+        // aerial or cable
+        let was_cable = self.cfg.transmitter.is_cable();
+        ui.horizontal(|ui| {
+            ui.label("System");
+            let mut cable = was_cable;
+            ui.selectable_value(&mut cable, false, "DVB-T (aerial)");
+            ui.selectable_value(&mut cable, true, "DVB-C (cable)").on_hover_text(
+                "One QAM carrier for a TV's cable (DVB-C) tuner: up to 51 Mbit/s at 256-QAM, about twice DVB-T. Connect through coax and an attenuator, and scan in Cable mode on the TV.",
+            );
+            if cable != was_cable {
+                self.cfg.transmitter.system = cable.then(|| "dvbc".to_string());
+                if cable {
+                    // DVB-C carries everything in one multiplex
+                    if self.cfg.second.is_some() {
+                        self.second_stash = self.cfg.second.take();
+                    }
+                    self.mux = 0;
+                    self.selected = 0;
+                }
+                ch = true;
+            }
+        });
+        let t = &mut self.cfg.transmitter;
+        let cable = t.is_cable();
         egui::Grid::new("tx").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("UHF channel");
             let cur = ((t.frequency_mhz - 306.0) / 8.0).round() as i32;
@@ -342,6 +365,23 @@ impl App {
             ui.label("Frequency");
             ch |= ui.add(egui::DragValue::new(&mut t.frequency_mhz).range(1.0..=6000.0).speed(0.1).suffix(" MHz").max_decimals(3)).changed();
             ui.end_row();
+            if cable {
+                ui.label("QAM");
+                ui.horizontal(|ui| {
+                    let mut q = t.qam.unwrap_or(256);
+                    for o in dvbt_tx::dvbt::params::CABLE_QAMS {
+                        ch |= ui.selectable_value(&mut q, o, format!("{o}")).changed();
+                    }
+                    t.qam = Some(q);
+                });
+                ui.end_row();
+                ui.label("Symbol rate").on_hover_text("6952 fills an 8 MHz cable channel; 6900 is common on cable networks. The TV must be told the same value if it asks.");
+                let mut sr = t.symbol_rate_ksym.unwrap_or(6952);
+                ch |= ui.add(egui::DragValue::new(&mut sr).range(1000..=7200).speed(5).suffix(" ksym/s")).changed();
+                t.symbol_rate_ksym = Some(sr);
+                ui.end_row();
+                return;
+            }
             ui.label("Bandwidth");
             ui.horizontal(|ui| {
                 for b in [6, 7, 8] {
@@ -362,11 +402,32 @@ impl App {
             ch |= combo(ui, "guard", &mut t.guard, &GUARDS);
             ui.end_row();
         });
-        if let Ok(p) = self.cfg.params() {
-            ui.label(RichText::new(format!("Multiplex capacity: {:.3} Mbit/s", p.ts_bitrate() / 1e6)).strong());
+        match self.cfg.params() {
+            Ok(p) => {
+                ui.label(RichText::new(format!("Multiplex capacity: {:.3} Mbit/s", p.ts_bitrate() / 1e6)).strong());
+                if let Some(c) = &p.cable {
+                    ui.label(
+                        RichText::new(format!(
+                            "Occupies {:.2} MHz around {:.3} MHz. On the TV: Cable (DVB-C) scan, frequency {:.3} MHz, symbol rate {:.0}, {}-QAM.",
+                            c.bandwidth_hz() / 1e6,
+                            self.cfg.transmitter.frequency_mhz,
+                            self.cfg.transmitter.frequency_mhz,
+                            c.symbol_rate / 1e3,
+                            c.qam
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                }
+            }
+            Err(e) => {
+                ui.colored_label(Color32::LIGHT_RED, format!("{e:#}"));
+            }
         }
         ui.add_space(6.0);
-        ch |= self.second_mux_ui(ui);
+        if !self.cfg.transmitter.is_cable() {
+            ch |= self.second_mux_ui(ui);
+        }
 
         ui.add_space(10.0);
         ui.heading("HackRF");
@@ -383,8 +444,12 @@ impl App {
             ui.end_row();
             ui.label("Oversample");
             ui.horizontal(|ui| {
-                ch |= ui.selectable_value(&mut t.oversample, 1, "1×").changed();
-                ch |= ui.selectable_value(&mut t.oversample, 2, "2× (cleaner)").changed();
+                let cable = t.is_cable();
+                ch |= ui.selectable_value(&mut t.oversample, 1, "1×").on_hover_text(if cable { "2 samples per symbol" } else { "" }).changed();
+                ch |= ui
+                    .selectable_value(&mut t.oversample, 2, "2× (cleaner)")
+                    .on_hover_text(if cable { "2.5 samples per symbol: the HackRF's copies of the signal land further away" } else { "" })
+                    .changed();
             });
             ui.end_row();
         });
