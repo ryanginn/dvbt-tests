@@ -129,6 +129,9 @@ pub struct Service {
     /// folder of .tti teletext pages (wxTED / edit.tf / VBIT format) sent with this channel
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teletext: Option<String>,
+    /// MHEG-5 interactive pages (red button / radio slideshow)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mheg: Option<super::mheg::MhegApp>,
     /// name in the teletext header row (default: the channel name; 11 characters fit)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teletext_name: Option<String>,
@@ -317,6 +320,8 @@ pub struct Planned {
     pub hd: bool,
     /// HLS source: segments arrive in bursts
     pub bursty: bool,
+    /// MHEG-5 app and the folder its picture paths are relative to
+    pub mheg: Option<(super::mheg::MhegApp, Option<std::path::PathBuf>)>,
 }
 
 fn is_local(src: &str) -> bool {
@@ -347,7 +352,8 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
     let fixed: f64 = cfg
         .services
         .iter()
-        .map(|s| s.video_kbps.unwrap_or(0) as f64 + s.audio_kbps as f64 + if has_teletext(s) { TELETEXT_KBPS / 1.10 } else { 0.0 })
+        .map(|s| s.video_kbps.unwrap_or(0) as f64 + s.audio_kbps as f64 + if has_teletext(s) { TELETEXT_KBPS / 1.10 } else { 0.0 }
+                + if s.mheg.is_some() { super::remux::OC_KBPS / 1.10 } else { 0.0 })
         .sum::<f64>()
         * 1000.0;
     let auto_video: Vec<usize> = cfg
@@ -382,7 +388,9 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         };
         let ak = s.audio_kbps;
         let mux_bps = (((vk + ak) as f64 * 1000.0 * overhead + per_service_fixed) / 1000.0).ceil() as u32 * 1000;
-        total += mux_bps as f64 + if has_teletext(s) { TELETEXT_KBPS * 1000.0 } else { 0.0 };
+        total += mux_bps as f64
+            + if has_teletext(s) { TELETEXT_KBPS * 1000.0 } else { 0.0 }
+            + if s.mheg.is_some() { super::remux::OC_KBPS * 1000.0 } else { 0.0 };
         let service_id = service_id_for(s, i);
         // PIDs follow the service id, so adding/removing/reordering channels never moves a running one
         let slot = service_id as usize % 224;
@@ -538,6 +546,7 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             ffmpeg_args: if build_args { a } else { Vec::new() },
             copy,
             hd,
+            mheg: s.mheg.clone().filter(|m| !m.pages.is_empty()).map(|m| (m, base_dir.map(|b| b.to_path_buf()))),
             bursty: [Some(s.source.as_str()), s.audio_source.as_deref()].iter().flatten().any(|u| {
                 let u = u.to_ascii_lowercase();
                 u.contains(".m3u8") || u.contains("/hls")

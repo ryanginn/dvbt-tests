@@ -835,6 +835,9 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
             ui.end_row();
         });
     });
+    egui::CollapsingHeader::new("Interactive pages (MHEG-5)").id_salt("mheg").show(ui, |ui| {
+        ch |= mheg_editor(ui, s, base.clone());
+    });
     egui::CollapsingHeader::new("Advanced").id_salt("adv").show(ui, |ui| {
         egui::Grid::new("adv_g").num_columns(2).show(ui, |ui| {
             ui.label("Separate audio source");
@@ -862,4 +865,247 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
         });
     });
     ch
+}
+
+fn colour_picker(ui: &mut egui::Ui, value: &mut String, allow_transparent: bool) -> bool {
+    let mut ch = false;
+    let transparent = value.trim().eq_ignore_ascii_case("transparent");
+    let mut rgb = dvbt_tx::mux::mheg::parse_colour(value).map(|c| [c[0], c[1], c[2]]).unwrap_or([0, 0, 0]);
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(!transparent, |ui| {
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                *value = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+                ch = true;
+            }
+        });
+        if allow_transparent {
+            let mut t = transparent;
+            if ui.checkbox(&mut t, "transparent (video shows through)").changed() {
+                *value = if t { "transparent".into() } else { "#000040".into() };
+                ch = true;
+            }
+        }
+    });
+    ch
+}
+
+/// Page builder for a channel's MHEG-5 app, with a preview of the selected page.
+fn mheg_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> bool {
+    use dvbt_tx::mux::mheg::{MhegApp, MhegPage};
+    let mut ch = false;
+    let mut on = s.mheg.is_some();
+    if ui
+        .checkbox(&mut on, "Broadcast an interactive app on this channel")
+        .on_hover_text("Pages your TV shows with the red button (TV) or straight away (radio). Needs a TV with MHEG-5 (UK Freeview / Saorview).")
+        .changed()
+    {
+        s.mheg = if on {
+            let mut app = MhegApp::default();
+            if s.kind == Kind::Radio {
+                app.start = "immediate".into();
+                app.pages[0].seconds = 10;
+            }
+            Some(app)
+        } else {
+            None
+        };
+        ch = true;
+    }
+    let Some(app) = s.mheg.as_mut() else { return ch };
+    let sel_id = ui.make_persistent_id(("mheg_sel", s.service_id, s.lcn));
+    let mut sel: usize = ui.data(|d| d.get_temp(sel_id)).unwrap_or(0);
+    egui::Grid::new("mheg_app").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label("Starts");
+        ui.horizontal(|ui| {
+            for (v, l) in [("red_button", "with a \"Press RED\" prompt over the video"), ("immediate", "straight away, full screen (radio)")] {
+                if ui.selectable_label(app.start == v, l).clicked() {
+                    app.start = v.into();
+                    ch = true;
+                }
+            }
+        });
+        ui.end_row();
+        if app.start != "immediate" {
+            ui.label("Prompt");
+            ui.horizontal(|ui| {
+                ch |= ui.add(egui::TextEdit::singleline(&mut app.prompt).desired_width(160.0)).changed();
+                ui.label("shown for");
+                ch |= ui.add(egui::DragValue::new(&mut app.prompt_seconds).range(1..=600).suffix(" s")).changed();
+            });
+            ui.end_row();
+        }
+    });
+    ui.add_space(4.0);
+    let n = app.pages.len();
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Pages:");
+        for i in 0..n {
+            let t = &app.pages[i].title;
+            let label = if t.trim().is_empty() { format!("{}", i + 1) } else { format!("{} {}", i + 1, t.chars().take(12).collect::<String>()) };
+            if ui.selectable_label(sel == i, label).clicked() {
+                sel = i;
+            }
+        }
+        if ui.button("+ Page").clicked() {
+            app.pages.push(MhegPage { title: format!("Page {}", n + 1), text: String::new(), red: Some(1), ..MhegPage::default() });
+            sel = app.pages.len() - 1;
+            ch = true;
+        }
+    });
+    sel = sel.min(app.pages.len().saturating_sub(1));
+    if app.pages.is_empty() {
+        app.pages.push(MhegPage::default());
+        ch = true;
+    }
+    let n = app.pages.len();
+    ui.horizontal(|ui| {
+        if ui.add_enabled(sel > 0, egui::Button::new("Move left")).clicked() {
+            app.pages.swap(sel, sel - 1);
+            sel -= 1;
+            ch = true;
+        }
+        if ui.add_enabled(sel + 1 < n, egui::Button::new("Move right")).clicked() {
+            app.pages.swap(sel, sel + 1);
+            sel += 1;
+            ch = true;
+        }
+        if ui.add_enabled(n > 1, egui::Button::new("Delete page")).clicked() {
+            app.pages.remove(sel);
+            // keep key links pointing at the same pages
+            for p in app.pages.iter_mut() {
+                for k in [&mut p.red, &mut p.green, &mut p.yellow, &mut p.blue] {
+                    *k = match *k {
+                        Some(t) if t == sel + 1 => None,
+                        Some(t) if t > sel + 1 => Some(t - 1),
+                        x => x,
+                    };
+                }
+            }
+            sel = sel.min(app.pages.len() - 1);
+            ch = true;
+        }
+    });
+    let n = app.pages.len();
+    let titles: Vec<String> = app.pages.iter().enumerate().map(|(i, p)| format!("{} {}", i + 1, p.title)).collect();
+    let p = &mut app.pages[sel];
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            egui::Grid::new("mheg_page").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Title");
+                ch |= ui.add(egui::TextEdit::singleline(&mut p.title).desired_width(300.0)).changed();
+                ui.end_row();
+                ui.label("Text");
+                ch |= ui.add(egui::TextEdit::multiline(&mut p.text).desired_width(300.0).desired_rows(4)).changed();
+                ui.end_row();
+                ui.label("Picture");
+                ui.horizontal(|ui| {
+                    let mut t = p.image.clone().unwrap_or_default();
+                    if ui.add(egui::TextEdit::singleline(&mut t).desired_width(180.0).hint_text("(none) png/jpg")).changed() {
+                        p.image = if t.trim().is_empty() { None } else { Some(t) };
+                        ch = true;
+                    }
+                    if ui.button("Choose…").clicked() {
+                        let mut d = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg"]);
+                        if let Some(b) = &base {
+                            d = d.set_directory(b);
+                        }
+                        if let Some(f) = d.pick_file() {
+                            p.image = Some(f.to_string_lossy().to_string());
+                            ch = true;
+                        }
+                    }
+                    if p.image.is_some() && ui.button("Clear").clicked() {
+                        p.image = None;
+                        ch = true;
+                    }
+                });
+                ui.end_row();
+                ui.label("Background");
+                ch |= colour_picker(ui, &mut p.background, true);
+                ui.end_row();
+                ui.label("Title colour");
+                ch |= colour_picker(ui, &mut p.title_colour, false);
+                ui.end_row();
+                ui.label("Text colour");
+                ch |= colour_picker(ui, &mut p.text_colour, false);
+                ui.end_row();
+                ui.label("Next page after");
+                ui.horizontal(|ui| {
+                    let mut auto = p.seconds > 0;
+                    if ui.checkbox(&mut auto, "").changed() {
+                        p.seconds = if auto { 10 } else { 0 };
+                        ch = true;
+                    }
+                    if p.seconds > 0 {
+                        ch |= ui.add(egui::DragValue::new(&mut p.seconds).range(1..=3600).suffix(" s")).changed();
+                    } else {
+                        ui.label(RichText::new("(stays until a key is pressed)").weak());
+                    }
+                });
+                ui.end_row();
+                for (name, key) in [("Red key", &mut p.red), ("Green key", &mut p.green), ("Yellow key", &mut p.yellow), ("Blue key", &mut p.blue)] {
+                    ui.label(name);
+                    let cur = key.map(|t| titles.get(t - 1).cloned().unwrap_or_default()).unwrap_or_else(|| "(nothing)".into());
+                    egui::ComboBox::new(("mheg_key", name), "").selected_text(cur).width(200.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(key.is_none(), "(nothing)").clicked() {
+                            *key = None;
+                            ch = true;
+                        }
+                        for i in 0..n {
+                            if ui.selectable_label(*key == Some(i + 1), &titles[i]).clicked() {
+                                *key = Some(i + 1);
+                                ch = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+        mheg_preview(ui, p, &titles);
+    });
+    ui.data_mut(|d| d.insert_temp(sel_id, sel));
+    ch
+}
+
+/// Rough 720x576 preview of a page (picture shown as a placeholder box).
+fn mheg_preview(ui: &mut egui::Ui, p: &dvbt_tx::mux::mheg::MhegPage, titles: &[String]) {
+    use dvbt_tx::mux::mheg::parse_colour;
+    let scale = 0.5;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(720.0 * scale, 576.0 * scale), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let c = |s: &str| {
+        let v = parse_colour(s).unwrap_or([0, 0, 0, 0xff]);
+        if v[3] == 0xff { None } else { Some(Color32::from_rgb(v[0], v[1], v[2])) }
+    };
+    let at = |x: f32, y: f32| rect.min + egui::vec2(x * scale, y * scale);
+    painter.rect_filled(rect, 0.0, c(&p.background).unwrap_or(Color32::from_gray(60)));
+    if c(&p.background).is_none() {
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, "(video)", egui::FontId::proportional(14.0), Color32::from_gray(120));
+    }
+    let mut y = 46.0;
+    if !p.title.trim().is_empty() {
+        painter.text(at(60.0, y), egui::Align2::LEFT_TOP, &p.title, egui::FontId::proportional(36.0 * scale), c(&p.title_colour).unwrap_or(Color32::YELLOW));
+        y += 56.0;
+    }
+    if p.image.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        let h = if p.text.trim().is_empty() { 380.0 } else { 220.0 };
+        let r = egui::Rect::from_min_size(at(110.0, y), egui::vec2(500.0 * scale, h * scale));
+        painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, Color32::from_gray(160)), egui::StrokeKind::Inside);
+        let name = std::path::Path::new(p.image.as_deref().unwrap()).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(12.0), Color32::from_gray(200));
+        y += h + 12.0;
+    }
+    if !p.text.trim().is_empty() {
+        let galley = painter.layout(p.text.clone(), egui::FontId::proportional(24.0 * scale), c(&p.text_colour).unwrap_or(Color32::WHITE), 600.0 * scale);
+        painter.galley(at(60.0, y), galley, Color32::WHITE);
+    }
+    let mut fx = 60.0;
+    for (k, col) in [(p.red, Color32::from_rgb(0xe0, 0x20, 0x20)), (p.green, Color32::from_rgb(0x20, 0xd0, 0x20)), (p.yellow, Color32::from_rgb(0xf0, 0xe0, 0x20)), (p.blue, Color32::from_rgb(0x40, 0x90, 0xff))] {
+        if let Some(t) = k {
+            let label: String = titles.get(t - 1).map(|s| s.split_once(' ').map(|x| x.1).unwrap_or(s).chars().take(14).collect()).unwrap_or_default();
+            painter.text(at(fx, 576.0 - 76.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(24.0 * scale), col);
+            fx += 150.0;
+        }
+    }
 }

@@ -47,7 +47,8 @@ See `examples/channels.toml`. Per service:
 | `video_codec` | `h264`, `mpeg2`, `hevc` (DVB-T2-era tuners only) or `copy`. Default: H.264 if available. `copy` passes the source's video through untouched, which costs almost no CPU and suits TVHeadend channels; `video_kbps` is then the space reserved for it. |
 | `resolution`, `fps`, `aspect` | `"1280x720"` etc., `25`/`50` (50 costs about twice the CPU), `"16:9"`/`"4:3"` |
 | `audio_codec`, `x264_preset`, `gop` | `mp2`/`aac`/`ac3`/`copy`, `ultrafast`…`medium` (also used for x265), keyframe interval in frames |
-| `teletext`, `teletext_name` | Folder of `.tti` pages (wxTED / edit.tf / VBIT format). Sent as DVB teletext (about 76 kbit/s). Files are re-read every few seconds while on air. |
+| `teletext`, `teletext_name` | Folder of `.tti` pages (wxTED / edit.tf / VBIT format), and the name shown in green in the header row. Sent as DVB teletext (about 76 kbit/s). Files are re-read every few seconds while on air. |
+| `mheg` | Interactive pages (MHEG-5). Build them in the GUI (channel editor > Interactive pages) or see `examples/channels.toml`. TV channels get a "Press RED" prompt; radio channels can show full-screen picture slideshows. Uses about 250 kbit/s. |
 | `provider`, `hidden` | Provider name for this channel (default: the network's), and whether to hide it from the TV's list |
 | `video_kbps` / `audio_kbps` | Fixed rates. Leave `video_kbps` out to share the spare capacity automatically. |
 | `lcn`, `service_id` | Channel number shown on the TV, and the DVB service id (default `0x100 + lcn`; PIDs follow it) |
@@ -68,12 +69,12 @@ Transmitter settings:
 
 - **One encoder per channel.** Each channel is its own supervised `ffmpeg`: x264 CBR plus MP2, written as a CBR TS at a planned rate. If one feed dies, only that channel restarts.
 - **Timing.** The remux places every packet at the time its position in its input implies, and restamps the PCR, so PCR jitter stays tiny.
-- **SI tables.** It drops each encoder's own SI and generates PAT, SDT, NIT and TDT. The NIT carries the terrestrial delivery descriptor and logical channel numbers. For `copy` channels the service type is read from the encoder's PMT. Teletext is inserted per channel, timed from that channel's PCR, and added to its PMT.
+- **SI tables.** It drops each encoder's own SI and generates PAT, SDT, NIT and TDT. The NIT carries the terrestrial delivery descriptor and logical channel numbers. For `copy` channels the service type is read from the encoder's PMT. Teletext is inserted per channel, timed from that channel's PCR, and added to its PMT. MHEG-5 apps are compiled to ASN.1 BER and sent in a DSM-CC object carousel (stream type 0x0B), signalled with data_broadcast_id 0x0106 and application types 0x0101 and 0x0505.
 - **Constant rate.** It pads with nulls to the exact DVB-T payload rate. The HackRF's sample clock paces everything.
 
 ## Not done yet
 
-- **MHEG-5.** DSM-CC carousel and red-button apps. Slideshow radio is currently a video service.
+- **MHEG-5 beyond pages.** The builder makes pages with text, pictures, colour-key links and timers. There are no lists, video scaling, or return-channel features.
 - **EIT.** No now/next EPG (could come from XMLTV).
 - **Spectrum mask.** No symbol windowing for a tighter shoulder.
 

@@ -1,6 +1,8 @@
 pub mod config;
 pub mod remux;
 pub mod teletext;
+pub mod mheg;
+pub mod carousel;
 pub mod si;
 
 use anyhow::{Context, Result};
@@ -266,13 +268,14 @@ pub struct Mux {
     pub remux: Remux,
     runners: Vec<Runner>,
     ffmpeg: String,
+    oc_versions: std::collections::HashMap<u16, u8>,
 }
 
 impl Mux {
     pub fn start(cfg: &Config, planned: &[Planned], ffmpeg: &str) -> Result<Mux> {
         let params = cfg.params()?;
         let remux = Remux::new(mux_info(cfg, planned, 0)?, params.ts_bitrate());
-        let mut m = Mux { remux, runners: Vec::new(), ffmpeg: ffmpeg.to_string() };
+        let mut m = Mux { remux, runners: Vec::new(), ffmpeg: ffmpeg.to_string(), oc_versions: Default::default() };
         for p in planned {
             m.add(p.clone());
         }
@@ -283,7 +286,37 @@ impl Mux {
         let q: SharedQueue = Arc::new(Mutex::new(InputQueue::default()));
         let opts = remux::InputOpts { pmt_pid: p.pmt_pid, snoop_type: p.copy.then_some(p.hd), teletext: p.teletext.clone(), bursty: p.bursty };
         self.remux.add_input(p.service_id, &p.name, q.clone(), p.mux_bps as f64, opts);
+        self.update_carousel(&p);
         self.runners.push(Runner::spawn(p, self.ffmpeg.clone(), q));
+    }
+
+    /// (Re)builds a channel's MHEG carousel; a new version makes receivers reload the app.
+    fn update_carousel(&mut self, p: &Planned) {
+        let oc = match &p.mheg {
+            None => None,
+            Some((app, base)) => match mheg::build(app, base.as_deref(), &self.ffmpeg) {
+                Ok(files) => {
+                    let v = self.oc_versions.entry(p.service_id).or_insert(0);
+                    *v = (*v + 1) % 32;
+                    let pid = p.es_pid + 0x0d;
+                    let car = carousel::Carousel::build(&files, 1, *v, pid, remux::OC_KBPS * 1000.0);
+                    crate::logln!(
+                        "[mheg] {}: {} page(s), {} files, {:.0} kB carousel (one cycle every {:.1}s)",
+                        p.name,
+                        app.pages.len(),
+                        files.len(),
+                        car.bytes as f64 / 1000.0,
+                        car.packets.len() as f64 * 1504.0 / (remux::OC_KBPS * 1000.0)
+                    );
+                    Some((pid, 1, car))
+                }
+                Err(e) => {
+                    crate::logln!("[mheg] {}: {e:#}", p.name);
+                    None
+                }
+            },
+        };
+        self.remux.set_carousel(p.service_id, oc);
     }
 
     /// Apply a new line-up: only channels whose encoding changed are restarted.
@@ -313,8 +346,12 @@ impl Mux {
             if !self.runners.iter().any(|r| r.planned.service_id == p.service_id) {
                 self.add(p.clone());
                 changed += 1;
-            } else if let Some(r) = self.runners.iter_mut().find(|r| r.planned.service_id == p.service_id) {
-                r.planned = p.clone(); // name/LCN-only changes
+            } else if let Some(i) = self.runners.iter().position(|r| r.planned.service_id == p.service_id) {
+                let mheg_changed = self.runners[i].planned.mheg != p.mheg;
+                self.runners[i].planned = p.clone(); // name/LCN-only changes
+                if mheg_changed {
+                    self.update_carousel(p);
+                }
             }
         }
         self.remux.set_info(mux_info(cfg, planned, 0)?);

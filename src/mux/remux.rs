@@ -82,9 +82,23 @@ struct InputState {
     learned_type: Option<u8>,
     /// teletext carousel, its continuity counter and next send time
     teletext: Option<(super::teletext::Carousel, u8, f64)>,
+    /// MHEG object carousel being sent
+    oc: Option<OcState>,
     /// last PCR sent for this channel: (output time, PCR in 27 MHz units)
     last_pcr: Option<(f64, u64)>,
 }
+
+struct OcState {
+    pid: u16,
+    carousel_id: u32,
+    car: super::carousel::Carousel,
+    pos: usize,
+    cc: u8,
+    next: f64,
+}
+
+/// Object carousel bitrate per channel with an MHEG app (TS level).
+pub const OC_KBPS: f64 = 250.0;
 
 /// How the remux treats one channel's stream.
 #[derive(Clone, Debug, Default)]
@@ -145,8 +159,17 @@ impl Remux {
             opts,
             learned_type: None,
             teletext,
+            oc: None,
             last_pcr: None,
         });
+    }
+
+    /// Starts, replaces or removes a channel's MHEG object carousel.
+    pub fn set_carousel(&mut self, sid: u16, oc: Option<(u16, u32, super::carousel::Carousel)>) {
+        if let Some(inp) = self.inputs.iter_mut().find(|i| i.sid == sid) {
+            let cc = inp.oc.as_ref().map(|o| o.cc).unwrap_or(0);
+            inp.oc = oc.map(|(pid, carousel_id, car)| OcState { pid, carousel_id, car, pos: 0, cc, next: 0.0 });
+        }
     }
 
     /// Version number of the current PAT/SDT/NIT.
@@ -252,6 +275,23 @@ impl Remux {
             pk[4..].copy_from_slice(&pes);
             self.pending.push_back(pk);
         }
+        // object carousels: a steady trickle per channel
+        for inp in self.inputs.iter_mut() {
+            if inp.anchor.is_none() {
+                continue;
+            }
+            let Some(oc) = inp.oc.as_mut() else { continue };
+            if oc.next > t || oc.car.packets.is_empty() {
+                continue;
+            }
+            let from = if oc.next == 0.0 || t - oc.next > 1.0 { t } else { oc.next };
+            oc.next = from + 1504.0 / (OC_KBPS * 1000.0);
+            let mut pk = oc.car.packets[oc.pos % oc.car.packets.len()];
+            oc.pos = (oc.pos + 1) % oc.car.packets.len();
+            pk[3] = (pk[3] & 0xf0) | oc.cc;
+            oc.cc = (oc.cc + 1) & 0x0f;
+            self.pending.push_back(pk);
+        }
         if let Some(p) = self.pending.pop_front() {
             return p;
         }
@@ -326,6 +366,9 @@ impl Remux {
                 if let (Some((_, tt_pid, _)), Some((car, _, _))) = (&inp.opts.teletext, &inp.teletext) {
                     let (m, p) = car.first_page;
                     add_es_to_pmt(&mut pk, 0x06, *tt_pid, &super::teletext::descriptor(m, p));
+                }
+                if let Some(oc) = &inp.oc {
+                    add_es_to_pmt(&mut pk, 0x0b, oc.pid, &super::carousel::pmt_descriptors(oc.carousel_id));
                 }
                 if let Some(hd) = inp.opts.snoop_type {
                     if let Some(st) = service_type_from_pmt(&pk, hd) {

@@ -27,6 +27,30 @@ source = "test"
 video_kbps = 2500
 teletext = "teletext"   # folder of .tti pages, relative to this file
 
+# Interactive pages (MHEG-5): a "Press RED" prompt over the video opens page 1.
+# Easiest to build in the GUI (channel editor > Interactive pages).
+[service.mheg]
+start = "red_button"
+prompt = "Press RED"
+
+[[service.mheg.page]]
+title = "Welcome"
+text = "This is an MHEG-5 app broadcast by dvbt-tx.\nGreen: pictures. Yellow: about. Back: return to TV."
+green = 2
+yellow = 3
+
+[[service.mheg.page]]
+title = "Pictures"
+image = "slides/slide1.jpg"
+seconds = 6
+red = 1
+
+[[service.mheg.page]]
+title = "About"
+text = "Pages, colour-key links and pictures are set per channel. Edits go out with Apply changes to air."
+background = "transparent"
+red = 1
+
 [[service]]
 name = "Test HD"
 lcn = 2
@@ -43,6 +67,26 @@ source = "test"
 slides = "slides"
 slide_seconds = 5
 audio_kbps = 128
+
+# The same radio idea done with MHEG: the TV shows the pictures itself, so it needs
+# no video bitrate at all (needs an MHEG-capable TV).
+[[service]]
+name = "MHEG Radio"
+lcn = 4
+kind = "radio"
+source = "test"
+audio_kbps = 128
+
+[service.mheg]
+start = "immediate"
+
+[[service.mheg.page]]
+image = "slides/slide2.jpg"
+seconds = 8
+
+[[service.mheg.page]]
+image = "slides/slide3.jpg"
+seconds = 8
 
 # Examples of real feeds (uncomment and edit):
 #
