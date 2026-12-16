@@ -3,6 +3,7 @@ pub mod remux;
 pub mod teletext;
 pub mod mheg;
 pub mod carousel;
+pub mod news;
 pub mod si;
 
 use anyhow::{Context, Result};
@@ -390,9 +391,42 @@ struct CarouselJob {
 }
 
 impl CarouselJob {
+    fn fetch_feed(&self, url: &str, news: &mut mheg::NewsData, failing: &mut std::collections::HashSet<String>) -> bool {
+        match news::fetch(url) {
+            Ok(items) => {
+                if failing.remove(url) {
+                    crate::logln!("[mheg] {}: {url} works again", self.name);
+                }
+                if items.is_empty() {
+                    crate::logln!("[mheg] {}: {url} has no stories", self.name);
+                }
+                let changed = news.get(url) != Some(&items);
+                news.insert(url.to_string(), items);
+                changed
+            }
+            Err(e) => {
+                if failing.insert(url.to_string()) {
+                    crate::logln!("[mheg] {}: could not fetch {url}: {e:#} (keeping the last stories)", self.name);
+                }
+                false
+            }
+        }
+    }
+
     fn run(self) {
+        use std::time::{Duration, Instant};
         let rate = self.app.kbps() * 1000.0;
-        let built = match mheg::build(&self.app, self.base.as_deref(), &self.ffmpeg, self.video) {
+        let mut pics = mheg::PictureCache::new(&self.ffmpeg);
+        let mut news = mheg::NewsData::new();
+        let mut failing = std::collections::HashSet::new();
+        let feeds = mheg::feeds(&self.app);
+        for (url, _) in &feeds {
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            self.fetch_feed(url, &mut news, &mut failing);
+        }
+        let built = match mheg::build(&self.app, self.base.as_deref(), self.video, &mut pics, &news) {
             Ok(b) => b,
             Err(e) => {
                 crate::logln!("[mheg] {}: {e:#}", self.name);
@@ -402,64 +436,86 @@ impl CarouselJob {
         for w in &built.warnings {
             crate::logln!("[mheg] {}: {w}", self.name);
         }
-        let mut files = built.files;
-        let car = carousel::Carousel::build(&files, 1, self.version, None, self.pid, rate);
+        let car = carousel::Carousel::build(&built.files, 1, self.version, None, self.pid, rate);
+        let stories: usize = news.values().map(|v| v.len()).sum();
         crate::logln!(
-            "[mheg] {}: {} page(s), {} files, {:.0} kB carousel (one cycle every {:.1}s){}",
+            "[mheg] {}: {} page(s), {} files, {:.0} kB carousel (one cycle every {:.1}s){}{}",
             self.name,
             self.app.pages.len(),
-            files.len(),
+            built.files.len(),
             car.bytes as f64 / 1000.0,
             car.packets.len() as f64 * 1504.0 / rate,
-            if built.live.is_empty() { String::new() } else { format!(", {} live picture(s)", built.live.len()) }
+            if built.live.is_empty() { String::new() } else { format!(", {} live picture(s)", built.live.len()) },
+            if feeds.is_empty() { String::new() } else { format!(", {} feed(s) with {stories} stories", feeds.len()) }
         );
         if self.stop.load(Ordering::Relaxed) {
             return;
         }
         *self.slot.lock().unwrap() = Some(car.clone());
         let mut prev = car;
-        let live = built.live;
-        if live.is_empty() {
+        let mut files = built.files;
+        let mut live = built.live;
+        if live.is_empty() && feeds.is_empty() {
             return;
         }
-        let start = std::time::Instant::now();
-        let mut due: Vec<std::time::Instant> = live.iter().map(|l| start + std::time::Duration::from_secs(l.refresh.max(5) as u64)).collect();
-        let mut failing = vec![false; live.len()];
+        let start = Instant::now();
+        let mut feed_due: Vec<Instant> = feeds.iter().map(|f| start + Duration::from_secs(f.1 as u64 * 60)).collect();
+        let mut live_due: Vec<Instant> = live.iter().map(|l| start + Duration::from_secs(l.refresh.max(5) as u64)).collect();
         while !self.stop.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            let now = std::time::Instant::now();
+            std::thread::sleep(Duration::from_millis(500));
+            let now = Instant::now();
             let mut changed = Vec::new();
-            for (k, l) in live.iter().enumerate() {
-                if now < due[k] || self.stop.load(Ordering::Relaxed) {
+            for (k, (url, mins)) in feeds.iter().enumerate() {
+                if now < feed_due[k] || self.stop.load(Ordering::Relaxed) {
                     continue;
                 }
-                due[k] = now + std::time::Duration::from_secs(l.refresh.max(5) as u64);
-                match mheg::fetch_picture(&l.source, None, l.w, l.h, &self.ffmpeg) {
-                    Ok(d) => {
-                        if failing[k] {
+                feed_due[k] = now + Duration::from_secs(*mins as u64 * 60);
+                if self.fetch_feed(url, &mut news, &mut failing) {
+                    changed.push(url.clone());
+                }
+            }
+            for (k, l) in live.iter().enumerate() {
+                if now < live_due[k] || self.stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                live_due[k] = now + Duration::from_secs(l.refresh.max(5) as u64);
+                match pics.refresh(&l.source, l.w, l.h) {
+                    Ok(true) => {
+                        failing.remove(&l.source);
+                        changed.push(l.file.clone());
+                    }
+                    Ok(false) => {
+                        if failing.remove(&l.source) {
                             crate::logln!("[mheg] {}: {} works again", self.name, l.source);
-                            failing[k] = false;
-                        }
-                        if let Some(f) = files.iter_mut().find(|f| f.name == l.file) {
-                            if f.data != d {
-                                f.data = d;
-                                changed.push(l.file.clone());
-                            }
                         }
                     }
                     Err(e) => {
-                        if !failing[k] {
+                        if failing.insert(l.source.clone()) {
                             crate::logln!("[mheg] {}: could not fetch {}: {e:#} (keeping the last picture)", self.name, l.source);
-                            failing[k] = true;
                         }
                     }
                 }
             }
-            if !changed.is_empty() && !self.stop.load(Ordering::Relaxed) {
-                let car = carousel::Carousel::build(&files, 1, self.version, Some(&prev), self.pid, rate);
-                *self.slot.lock().unwrap() = Some(car.clone());
-                prev = car;
-                crate::logln!("[mheg] {}: updated {} on air", self.name, changed.join(", "));
+            if changed.is_empty() || self.stop.load(Ordering::Relaxed) {
+                continue;
+            }
+            // Pictures come from the cache, so a rebuild only costs the encoding.
+            match mheg::build(&self.app, self.base.as_deref(), self.video, &mut pics, &news) {
+                Ok(b) => {
+                    if b.files == files {
+                        continue;
+                    }
+                    let car = carousel::Carousel::build(&b.files, 1, self.version, Some(&prev), self.pid, rate);
+                    *self.slot.lock().unwrap() = Some(car.clone());
+                    prev = car;
+                    files = b.files;
+                    if b.live.len() != live.len() {
+                        live_due = b.live.iter().map(|l| now + Duration::from_secs(l.refresh.max(5) as u64)).collect();
+                    }
+                    live = b.live;
+                    crate::logln!("[mheg] {}: updated {} on air", self.name, changed.join(", "));
+                }
+                Err(e) => crate::logln!("[mheg] {}: {e:#}", self.name),
             }
         }
     }

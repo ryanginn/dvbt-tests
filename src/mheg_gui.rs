@@ -3,7 +3,8 @@
 //! page and layer settings on the right. Apps can be imported and exported as files.
 
 use dvbt_tx::mux::config::{Kind, Service};
-use dvbt_tx::mux::mheg::{self, BoxLayer, ImageLayer, Layer, MenuItem, MenuLayer, MhegApp, MhegPage, TextLayer, VideoLayer, FONT_SIZES, VIDEO_H, VIDEO_W};
+use dvbt_tx::mux::mheg::{self, BoxLayer, ImageLayer, Layer, MenuItem, MenuLayer, MhegApp, MhegPage, NewsLayer, TextLayer, Ticker, VideoLayer, FONT_SIZES, VIDEO_H, VIDEO_W};
+use dvbt_tx::mux::news::NewsItem;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText};
 use std::collections::HashMap;
 use std::path::Path;
@@ -21,6 +22,8 @@ pub fn open(ctx: &egui::Context) {
 #[derive(Clone, Default)]
 struct State {
     page: usize,
+    /// the "TV picture" pseudo-page (ticker settings) is selected
+    tv: bool,
     layer: Option<usize>,
     drag: Option<Drag>,
 }
@@ -132,11 +135,17 @@ fn editor(ui: &mut egui::Ui, app: &mut MhegApp, base: Option<&Path>, video: bool
         ui.vertical(|ui| {
             ui.set_width(170.0);
             ui.label(RichText::new("Pages").strong());
+            let tv_label = if app.ticker.is_some() { "TV picture + ticker" } else { "TV picture (ticker off)" };
+            if ui.selectable_label(st.tv, tv_label).on_hover_text("What shows over the channel before the viewer opens the pages: the news ticker").clicked() {
+                st.tv = true;
+                st.layer = None;
+            }
             egui::ScrollArea::vertical().id_salt("mheg_pages").max_height(420.0).show(ui, |ui| {
                 for i in 0..app.pages.len() {
                     let name = page_label(app, i);
-                    if ui.selectable_label(st.page == i, name).clicked() {
+                    if ui.selectable_label(!st.tv && st.page == i, name).clicked() {
                         st.page = i;
+                        st.tv = false;
                         st.layer = None;
                     }
                 }
@@ -148,6 +157,7 @@ fn editor(ui: &mut egui::Ui, app: &mut MhegApp, base: Option<&Path>, video: bool
                     if ui.button(*label).clicked() {
                         app.pages.push(make(n, video));
                         st.page = app.pages.len() - 1;
+                        st.tv = false;
                         st.layer = None;
                         ch = true;
                         ui.close();
@@ -195,8 +205,13 @@ fn editor(ui: &mut egui::Ui, app: &mut MhegApp, base: Option<&Path>, video: bool
         let avail = ui.available_size();
         let k = ((avail.x - 380.0) / 720.0).min((avail.y - 30.0) / 576.0).clamp(0.4, 1.25);
         ui.vertical(|ui| {
-            ch |= canvas(ui, app, &mut st, base, video, k);
-            ui.label(RichText::new("Click a layer to select it, drag to move, drag the corner square to resize.").weak().small());
+            if st.tv {
+                tv_canvas(ui, app, k);
+                ui.label(RichText::new("The channel with the ticker over it (and the RED prompt when the app starts with one).").weak().small());
+            } else {
+                ch |= canvas(ui, app, &mut st, base, video, k);
+                ui.label(RichText::new("Click a layer to select it, drag to move, drag the corner square to resize.").weak().small());
+            }
         });
         ui.separator();
 
@@ -205,6 +220,10 @@ fn editor(ui: &mut egui::Ui, app: &mut MhegApp, base: Option<&Path>, video: bool
             ui.set_width(340.0);
             egui::ScrollArea::vertical().id_salt("mheg_props").show(ui, |ui| {
                 ui.vertical(|ui| {
+                    if st.tv {
+                        ch |= ticker_settings(ui, app);
+                        return;
+                    }
                     ch |= page_settings(ui, app, st.page);
                     ui.separator();
                     ch |= layer_list(ui, app, &mut st, video);
@@ -405,6 +424,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut MhegApp, st: &mut State, base: Option<&Pa
     let at = |x: i32, y: i32| o + egui::vec2(x as f32 * k, y as f32 * k);
     let r_of = |(x, y, w, h): (i32, i32, i32, i32)| Rect::from_min_size(at(x, y), egui::vec2(w as f32 * k, h as f32 * k));
     let titles: Vec<String> = (0..app.pages.len()).map(|i| app.pages[i].name.clone()).collect();
+    let app_ticker = app.ticker.clone();
     let p = &mut app.pages[st.page];
     let painter = ui.painter_at(rect);
 
@@ -422,6 +442,9 @@ fn canvas(ui: &mut egui::Ui, app: &mut MhegApp, st: &mut State, base: Option<&Pa
     }
     for l in &p.layers {
         draw_layer(ui.ctx(), &painter, l, k, &r_of, base);
+    }
+    if let Some(t) = app_ticker.as_ref().filter(|t| t.on_pages) {
+        draw_ticker(ui.ctx(), &painter, t, k, &r_of);
     }
     // colour key footer
     if p.footer {
@@ -562,8 +585,226 @@ fn draw_layer(ctx: &egui::Context, painter: &egui::Painter, l: &Layer, k: f32, r
                 text(painter, tr, &it.label, m.size, col(fg).unwrap_or(Color32::WHITE), "left", "middle", k);
             }
         }
+        Layer::News(n) => {
+            let items = match feed(ctx, &n.feed) {
+                Feed::Ready(v) if !v.is_empty() => v.iter().take(n.max_items.max(1)).map(|i| i.title.clone()).collect(),
+                Feed::Ready(_) => vec!["(the feed has no stories)".to_string()],
+                Feed::Loading => vec!["Loading news...".to_string()],
+                Feed::Failed(e) => vec![format!("Cannot fetch the feed: {e}")],
+                Feed::None => vec!["(enter the feed's URL)".to_string()],
+            };
+            for j in 0..n.max_items.max(1) {
+                let ir = r_of(n.item_rect(j));
+                let (bg, fg) = if j == 0 { (&n.highlight, &n.highlight_text) } else { (&n.colour, &n.text_colour) };
+                if let Some(c) = col(bg) {
+                    painter.rect_filled(ir, 0.0, c);
+                }
+                let tr = Rect::from_min_max(ir.min + egui::vec2(12.0 * k, 0.0), ir.max - egui::vec2(12.0 * k, 0.0));
+                if let Some(t) = items.get(j) {
+                    text(painter, tr, &one_line(t, n.size, (n.w - 24) as f32), n.size, col(fg).unwrap_or(Color32::WHITE), "left", "middle", k);
+                }
+            }
+        }
         Layer::Video(_) => {}
     }
+}
+
+/// Cuts `s` to fit `w` pixels on one line (as the builder does for headlines).
+fn one_line(s: &str, size: u32, w: f32) -> String {
+    if mheg::text_width(s, size) <= w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        if mheg::text_width(&format!("{out}{c}..."), size) > w {
+            break;
+        }
+        out.push(c);
+    }
+    format!("{}...", out.trim_end())
+}
+
+/// The channel with the ticker (and the RED prompt) over it.
+fn tv_canvas(ui: &mut egui::Ui, app: &MhegApp, k: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(720.0 * k, 576.0 * k), egui::Sense::hover());
+    let o = rect.min;
+    let r_of = |(x, y, w, h): (i32, i32, i32, i32)| Rect::from_min_size(o + egui::vec2(x as f32 * k, y as f32 * k), egui::vec2(w as f32 * k, h as f32 * k));
+    let painter = ui.painter_at(rect);
+    fake_video(&painter, rect, "(channel video)");
+    if app.start != "immediate" && !app.prompt.trim().is_empty() {
+        let pr = r_of((560, 40, 130, 44));
+        painter.rect_filled(pr, 0.0, Color32::from_rgb(0xc0, 0, 0));
+        text(&painter, pr, &app.prompt, 22, Color32::WHITE, "centre", "middle", k);
+    }
+    match &app.ticker {
+        Some(t) => draw_ticker(ui.ctx(), &painter, t, k, &r_of),
+        None => {
+            painter.text(rect.center_bottom() - egui::vec2(0.0, 40.0 * k), egui::Align2::CENTER_CENTER, "Ticker off: turn it on at the right", egui::FontId::proportional(16.0), Color32::WHITE);
+        }
+    }
+}
+
+fn draw_ticker(ctx: &egui::Context, painter: &egui::Painter, t: &Ticker, k: f32, r_of: &dyn Fn((i32, i32, i32, i32)) -> Rect) {
+    let (y, h) = (t.y, t.h.max(16));
+    painter.rect_filled(r_of((0, y, 720, h)), 0.0, col(&t.colour).unwrap_or(Color32::BLACK));
+    let label_w = if t.label.trim().is_empty() { 0 } else { (mheg::text_width(&t.label, t.size) as i32 + 32).max(60) };
+    let heads: Vec<String> = match feed(ctx, &t.feed) {
+        Feed::Ready(v) if !v.is_empty() => v.iter().map(|i| i.title.clone()).collect(),
+        Feed::Failed(e) => vec![format!("Cannot fetch the feed: {e}")],
+        Feed::None => vec!["(enter the feed's URL)".to_string()],
+        _ => vec!["Loading news...".to_string()],
+    };
+    let fg = col(&t.colour_text).unwrap_or(Color32::WHITE);
+    let now = ctx.input(|i| i.time);
+    let clip = r_of((label_w, y, 720 - label_w, h));
+    if t.mode == "scroll" {
+        let line = heads.join(mheg::TICKER_SEP) + mheg::TICKER_SEP;
+        let total = mheg::text_width(&line, t.size).max(100.0);
+        let off = (now * t.speed.clamp(10, 400) as f64) as f32 % (total + 720.0);
+        let x = 720.0 - off;
+        let tr = r_of(((x as i32), y, total as i32 + 40, h));
+        text(&painter.with_clip_rect(clip), tr, &line, t.size, fg, "left", "middle", k);
+        ctx.request_repaint();
+    } else {
+        let n = heads.len().max(1);
+        let j = (now / t.seconds.clamp(2, 120) as f64) as usize % n;
+        let tr = r_of((label_w + 16, y, 720 - label_w - 56, h));
+        text(&painter.with_clip_rect(clip), tr, &one_line(&heads[j], t.size, tr.width() / k), t.size, fg, "left", "middle", k);
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    if label_w > 0 {
+        let lr = r_of((0, y, label_w, h));
+        painter.rect_filled(lr, 0.0, col(&t.label_colour).unwrap_or(Color32::RED));
+        text(painter, lr, &t.label, t.size, col(&t.label_text_colour).unwrap_or(Color32::WHITE), "centre", "middle", k);
+    }
+}
+
+// ---------------------------------------------------------------- news feeds (preview)
+
+#[derive(Clone)]
+enum Feed {
+    None,
+    Loading,
+    Ready(Vec<NewsItem>),
+    Failed(String),
+}
+type Feeds = Arc<Mutex<HashMap<String, Feed>>>;
+
+fn feeds(ctx: &egui::Context) -> Feeds {
+    ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::NULL.with("mheg_feeds"), || Feeds::default()).clone())
+}
+
+/// The feed's stories for the preview, fetched in the background.
+fn feed(ctx: &egui::Context, url: &str) -> Feed {
+    let url = url.trim();
+    if url.is_empty() {
+        return Feed::None;
+    }
+    let all = feeds(ctx);
+    let mut m = all.lock().unwrap();
+    if let Some(f) = m.get(url) {
+        return f.clone();
+    }
+    m.insert(url.to_string(), Feed::Loading);
+    let (ctx, all2, url) = (ctx.clone(), all.clone(), url.to_string());
+    std::thread::spawn(move || {
+        let v = match dvbt_tx::mux::news::fetch(&url) {
+            Ok(items) => Feed::Ready(items),
+            Err(e) => Feed::Failed(format!("{e:#}")),
+        };
+        all2.lock().unwrap().insert(url, v);
+        ctx.request_repaint();
+    });
+    Feed::Loading
+}
+
+fn forget_feed(ctx: &egui::Context, url: &str) {
+    feeds(ctx).lock().unwrap().remove(url.trim());
+}
+
+fn feed_status(ui: &mut egui::Ui, url: &str) {
+    let (t, c) = match feed(ui.ctx(), url) {
+        Feed::None => return,
+        Feed::Loading => ("Fetching...".to_string(), ui.visuals().weak_text_color()),
+        Feed::Ready(v) => (format!("{} stories", v.len()), Color32::from_rgb(0x60, 0xc0, 0x60)),
+        Feed::Failed(e) => (e, Color32::LIGHT_RED),
+    };
+    ui.label(RichText::new(t).color(c).small());
+}
+
+fn ticker_settings(ui: &mut egui::Ui, app: &mut MhegApp) -> bool {
+    let mut ch = false;
+    ui.label(RichText::new("News ticker").strong());
+    let mut on = app.ticker.is_some();
+    if ui.checkbox(&mut on, "Headlines along the bottom of the screen").on_hover_text("Runs over the TV picture while the app is loaded, without the viewer pressing anything").changed() {
+        app.ticker = if on { Some(Ticker::default()) } else { None };
+        ch = true;
+    }
+    let Some(t) = app.ticker.as_mut() else {
+        ui.label(RichText::new("The headlines come from an RSS or Atom feed and are kept up to date over the air.").weak().small());
+        return ch;
+    };
+    egui::Grid::new("mheg_ticker_g").num_columns(2).spacing([8.0, 5.0]).show(ui, |ui| {
+        ui.label("Feed");
+        ui.vertical(|ui| {
+            ch |= ui.add(egui::TextEdit::singleline(&mut t.feed).desired_width(220.0).hint_text("https://… RSS or Atom")).changed();
+            ui.horizontal(|ui| {
+                if ui.button("Fetch now").clicked() {
+                    forget_feed(ui.ctx(), &t.feed);
+                }
+                feed_status(ui, &t.feed);
+            });
+        });
+        ui.end_row();
+        ui.label("Fetch every");
+        ch |= ui.add(egui::DragValue::new(&mut t.refresh_minutes).range(1..=240).suffix(" min")).changed();
+        ui.end_row();
+        ui.label("Style");
+        ui.horizontal(|ui| {
+            for (v, label) in [("scroll", "Scrolls along"), ("rotate", "One at a time")] {
+                if ui.selectable_label(t.mode == v, label).clicked() {
+                    t.mode = v.into();
+                    ch = true;
+                }
+            }
+        });
+        ui.end_row();
+        if t.mode == "scroll" {
+            ui.label("Speed");
+            ch |= ui.add(egui::DragValue::new(&mut t.speed).range(20..=300).suffix(" px/s")).changed();
+        } else {
+            ui.label("Each for");
+            ch |= ui.add(egui::DragValue::new(&mut t.seconds).range(2..=120).suffix(" s")).changed();
+        }
+        ui.end_row();
+        ui.label("Position");
+        ui.horizontal(|ui| {
+            ch |= ui.add(egui::DragValue::new(&mut t.y).prefix("y ").range(0..=560)).changed();
+            ch |= ui.add(egui::DragValue::new(&mut t.h).prefix("h ").range(20..=80)).changed();
+        });
+        ui.end_row();
+        ui.label("Bar");
+        ui.horizontal(|ui| {
+            ch |= colour(ui, &mut t.colour, None);
+            ch |= colour(ui, &mut t.colour_text, None);
+        });
+        ui.end_row();
+        ui.label("Text size");
+        ch |= size_combo(ui, "mheg_ticker_size", &mut t.size);
+        ui.end_row();
+        ui.label("Label");
+        ui.horizontal(|ui| {
+            ch |= ui.add(egui::TextEdit::singleline(&mut t.label).desired_width(80.0).hint_text("none")).changed();
+            ch |= colour(ui, &mut t.label_colour, None);
+            ch |= colour(ui, &mut t.label_text_colour, None);
+        });
+        ui.end_row();
+        ui.label("");
+        ch |= ui.checkbox(&mut t.on_pages, "also over the app's pages").changed();
+        ui.end_row();
+    });
+    ui.label(RichText::new("Stories arrive with the carousel, so keep the bitrate up if the ticker is slow to change.").weak().small());
+    ch
 }
 
 /// Text roughly as the TV draws it (Tiresias-like size, wrapped, aligned in its box).
@@ -702,6 +943,28 @@ fn layer_list(ui: &mut egui::Ui, app: &mut MhegApp, st: &mut State, video: bool)
                     highlight: "#c00000".into(),
                     highlight_text: "#ffffff".into(),
                     items,
+                }),
+                p,
+                st,
+            );
+            ch = true;
+        }
+        if ui.button("+ News").on_hover_text("Headlines from an RSS/Atom feed; OK opens the story, Back returns to the list").clicked() {
+            add(
+                Layer::News(NewsLayer {
+                    x: 60,
+                    y: 110,
+                    w: 600,
+                    feed: String::new(),
+                    max_items: 6,
+                    item_height: 40,
+                    gap: 4,
+                    size: 24,
+                    colour: "#303030".into(),
+                    text_colour: "#ffffff".into(),
+                    highlight: "#c00000".into(),
+                    highlight_text: "#ffffff".into(),
+                    refresh_minutes: 5,
                 }),
                 p,
                 st,
@@ -914,6 +1177,54 @@ fn layer_settings(ui: &mut egui::Ui, l: &mut Layer, titles: &[String], base: Opt
                 }
                 ui.label(RichText::new("Up/Down move the highlight, OK opens the item's page.").weak().small());
             });
+            ui.end_row();
+        }
+        Layer::News(n) => {
+            ui.label("Feed");
+            ui.vertical(|ui| {
+                ch |= ui.add(egui::TextEdit::singleline(&mut n.feed).desired_width(220.0).hint_text("https://… RSS or Atom")).changed();
+                ui.horizontal(|ui| {
+                    if ui.button("Fetch now").on_hover_text("Fetch the feed again for this preview").clicked() {
+                        forget_feed(ui.ctx(), &n.feed);
+                    }
+                    feed_status(ui, &n.feed);
+                });
+            });
+            ui.end_row();
+            ui.label("Fetch every");
+            ch |= ui.add(egui::DragValue::new(&mut n.refresh_minutes).range(1..=240).suffix(" min")).on_hover_text("New stories go on air as they come in").changed();
+            ui.end_row();
+            ui.label("Stories");
+            ch |= ui.add(egui::DragValue::new(&mut n.max_items).range(1..=12)).on_hover_text("How many headlines the list shows").changed();
+            ui.end_row();
+            ui.label("Item height");
+            ui.horizontal(|ui| {
+                ch |= ui.add(egui::DragValue::new(&mut n.item_height).range(16..=120)).changed();
+                ui.label("gap");
+                ch |= ui.add(egui::DragValue::new(&mut n.gap).range(0..=40)).changed();
+            });
+            ui.end_row();
+            ui.label("Text size");
+            ch |= size_combo(ui, "mheg_news_size", &mut n.size);
+            ui.end_row();
+            ui.label("Item");
+            ui.horizontal(|ui| {
+                ch |= colour(ui, &mut n.colour, Some("none"));
+                ch |= colour(ui, &mut n.text_colour, None);
+            });
+            ui.end_row();
+            ui.label("Highlighted");
+            ui.horizontal(|ui| {
+                ch |= colour(ui, &mut n.highlight, None);
+                ch |= colour(ui, &mut n.highlight_text, None);
+            });
+            ui.end_row();
+            ui.label("");
+            ui.label(
+                RichText::new("OK opens a story in the list's place.\nUp/Down: other stories. Back: the list.")
+                    .weak()
+                    .small(),
+            );
             ui.end_row();
         }
         Layer::Video(_) => {

@@ -29,18 +29,29 @@ teletext = "teletext"   # folder of .tti pages, relative to this file
 
 # Interactive pages (MHEG-5): a "Press RED" prompt over the video opens page 1.
 # Easiest to build in the GUI (channel editor > Interactive pages > Open the page editor).
-# Each page is a stack of layers, bottom first: box, text, image, menu, video.
+# Each page is a stack of layers, bottom first: box, text, image, menu, news, video.
 [service.mheg]
 start = "red_button"
 prompt = "Press RED"
 prompt_seconds = 10
 bitrate = 300                # kbit/s; more = pictures arrive sooner
 
+# Headlines from an RSS/Atom feed along the bottom of the screen, over the TV picture.
+# mode = "scroll" (moves along at `speed` px/s) or "rotate" (one every `seconds`).
+[service.mheg.ticker]
+feed = "https://feeds.bbci.co.uk/news/rss.xml"
+mode = "scroll"
+speed = 80
+label = "NEWS"
+refresh_minutes = 5
+on_pages = false             # true: also over the app's pages
+
 [[service.mheg.page]]
 name = "Index"
 background = "#202020"
 green = 2
 yellow = 3
+blue = 4
 
 [[service.mheg.page.layer]]
 type = "box"
@@ -155,6 +166,32 @@ y = 340
 w = 600
 h = 130
 text = "Pages, layers, menus and colour-key links are set per channel. Edits go out with Apply changes to air."
+
+# A news list from a feed: OK opens the story, Up/Down step through the stories,
+# Back returns to the list. New stories go on air as the feed changes.
+[[service.mheg.page]]
+name = "News"
+background = "#101820"
+red = 1
+
+[[service.mheg.page.layer]]
+type = "text"
+x = 60
+y = 36
+w = 600
+h = 50
+text = "Latest news"
+colour = "#ffcc00"
+size = 36
+
+[[service.mheg.page.layer]]
+type = "news"
+x = 60
+y = 100
+w = 600
+feed = "https://feeds.bbci.co.uk/news/rss.xml"
+max_items = 8
+refresh_minutes = 5
 
 [[service]]
 name = "Test HD"

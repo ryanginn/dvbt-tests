@@ -110,6 +110,7 @@ pub struct Carousel {
 }
 
 /// A file for the carousel's root directory.
+#[derive(Clone, PartialEq, Debug)]
 pub struct File {
     pub name: String,
     pub data: Vec<u8>,
