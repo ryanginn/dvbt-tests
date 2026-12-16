@@ -294,7 +294,7 @@ impl Mux {
     fn update_carousel(&mut self, p: &Planned) {
         let oc = match &p.mheg {
             None => None,
-            Some((app, base)) => match mheg::build(app, base.as_deref(), &self.ffmpeg) {
+            Some((app, base)) => match mheg::build(app, base.as_deref(), &self.ffmpeg, !matches!(p.service_type, 0x02 | 0x0a)) {
                 Ok(files) => {
                     let v = self.oc_versions.entry(p.service_id).or_insert(0);
                     *v = (*v + 1) % 32;

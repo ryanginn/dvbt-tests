@@ -223,6 +223,13 @@ const TAG_ORIG_FILL_COLOUR: u32 = 85;
 const TAG_H_JUSTIFICATION: u32 = 87;
 const TAG_V_JUSTIFICATION: u32 = 88;
 const TAG_TEXT_WRAPPING: u32 = 91;
+const TAG_STREAM: u32 = 21;
+const TAG_SHARED: u32 = 59;
+const TAG_STREAM_CHOOK: u32 = 45;
+const TAG_MULTIPLEX: u32 = 92;
+const TAG_AUDIO: u32 = 95;
+const TAG_VIDEO: u32 = 96;
+const TAG_COMPONENT_TAG: u32 = 98;
 const TAG_SET_TIMER: u32 = 210;
 const TAG_TRANSITION_TO: u32 = 222;
 
@@ -305,6 +312,33 @@ fn bitmap(id: i64, x: i64, y: i64, w: i64, h: i64, path: &str) -> Ber {
     )
 }
 
+/// A Stream object that keeps the channel's own video and audio playing. An MHEG app
+/// with no active Stream object makes the TV stop the decoders (ES 202 184 14.2.3).
+/// It sits in the Application, so it keeps running across scene changes.
+fn current_service(id: i64, video: bool) -> Ber {
+    let mut mux = vec![Ber::Ctx(TAG_AUDIO, vec![Ber::Int(id + 1), ctx_int(TAG_COMPONENT_TAG, -1)])];
+    if video {
+        mux.push(Ber::Ctx(
+            TAG_VIDEO,
+            vec![
+                Ber::Int(id + 2),
+                Ber::Ctx(TAG_ORIG_BOX_SIZE, vec![Ber::Int(720), Ber::Int(576)]),
+                ctx_int(TAG_COMPONENT_TAG, -1),
+            ],
+        ));
+    }
+    Ber::Ctx(
+        TAG_STREAM,
+        vec![
+            Ber::Int(id),
+            ctx_int(TAG_CHOOK, 10),
+            Ber::Ctx(TAG_ORIG_CONTENT, vec![Ber::Seq(vec![Ber::Octets(b"rec://svc/cur".to_vec())])]),
+            ctx_bool(TAG_SHARED, true),
+            Ber::Ctx(TAG_MULTIPLEX, mux),
+        ],
+    )
+}
+
 fn scene(group: &str, on_start: Vec<Ber>, items: Vec<Ber>) -> Ber {
     let mut v = vec![ext_ref(group, 0)];
     if !on_start.is_empty() {
@@ -375,7 +409,7 @@ fn load_png(path: &Path, max_w: u32, max_h: u32, ffmpeg: &str) -> Result<(Vec<u8
 
 /// Builds the carousel files ("name" -> content) for an app. Image paths are resolved
 /// against `base`.
-pub fn build(app: &MhegApp, base: Option<&Path>, ffmpeg: &str) -> Result<Vec<(String, Vec<u8>)>> {
+pub fn build(app: &MhegApp, base: Option<&Path>, ffmpeg: &str, video: bool) -> Result<Vec<(String, Vec<u8>)>> {
     if app.pages.is_empty() {
         bail!("the MHEG app has no pages");
     }
@@ -390,7 +424,10 @@ pub fn build(app: &MhegApp, base: Option<&Path>, ffmpeg: &str) -> Result<Vec<(St
         TAG_APPLICATION,
         vec![
             ext_ref("~/a", 0),
-            Ber::Ctx(TAG_ITEMS, vec![link(1, EVENT_IS_RUNNING, None, vec![transition_to(&first)])]),
+            Ber::Ctx(
+                TAG_ITEMS,
+                vec![link(1, EVENT_IS_RUNNING, None, vec![transition_to(&first)]), current_service(2, video)],
+            ),
             Ber::Ctx(
                 TAG_DEFAULT_ATTRIBUTES,
                 vec![
@@ -399,6 +436,7 @@ pub fn build(app: &MhegApp, base: Option<&Path>, ffmpeg: &str) -> Result<Vec<(St
                     colour(TAG_TEXT_COLOUR, [0xff, 0xff, 0xff, 0]),
                     Ber::Ctx(TAG_FONT, vec![Ber::Octets(b"rec://font/uk1".to_vec())]),
                     ctx_octets(TAG_FONT_ATTRIBUTES, b"plain.24.28.0"),
+                    ctx_int(TAG_STREAM_CHOOK, 10),
                     ctx_int(TAG_BITMAP_CHOOK, 4),
                 ],
             ),
@@ -509,7 +547,7 @@ mod tests {
     #[test]
     fn builds_app() {
         let app = MhegApp::default();
-        let files = build(&app, None, "ffmpeg").unwrap();
+        let files = build(&app, None, "ffmpeg", true).unwrap();
         let names: Vec<_> = files.iter().map(|f| f.0.as_str()).collect();
         assert_eq!(names, ["a", "prompt", "idle", "p1"]);
         assert_eq!(files[0].1[0], 0xa0); // [0] application
