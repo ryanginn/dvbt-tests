@@ -1,4 +1,5 @@
 mod gui;
+mod mheg_gui;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};

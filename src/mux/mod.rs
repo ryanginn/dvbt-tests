@@ -269,13 +269,15 @@ pub struct Mux {
     runners: Vec<Runner>,
     ffmpeg: String,
     oc_versions: std::collections::HashMap<u16, u8>,
+    /// per channel: tells its carousel worker to stop
+    oc_workers: std::collections::HashMap<u16, Arc<AtomicBool>>,
 }
 
 impl Mux {
     pub fn start(cfg: &Config, planned: &[Planned], ffmpeg: &str) -> Result<Mux> {
         let params = cfg.params()?;
         let remux = Remux::new(mux_info(cfg, planned, 0)?, params.ts_bitrate());
-        let mut m = Mux { remux, runners: Vec::new(), ffmpeg: ffmpeg.to_string(), oc_versions: Default::default() };
+        let mut m = Mux { remux, runners: Vec::new(), ffmpeg: ffmpeg.to_string(), oc_versions: Default::default(), oc_workers: Default::default() };
         for p in planned {
             m.add(p.clone());
         }
@@ -290,33 +292,30 @@ impl Mux {
         self.runners.push(Runner::spawn(p, self.ffmpeg.clone(), q));
     }
 
-    /// (Re)builds a channel's MHEG carousel; a new version makes receivers reload the app.
+    /// (Re)builds a channel's MHEG carousel in the background (fetching pictures can take a
+    /// while); the remux keeps sending the old one until the new one is ready. A new version
+    /// makes receivers reload the files.
     fn update_carousel(&mut self, p: &Planned) {
-        let oc = match &p.mheg {
-            None => None,
-            Some((app, base)) => match mheg::build(app, base.as_deref(), &self.ffmpeg, !matches!(p.service_type, 0x02 | 0x0a)) {
-                Ok(files) => {
-                    let v = self.oc_versions.entry(p.service_id).or_insert(0);
-                    *v = (*v + 1) % 32;
-                    let pid = p.es_pid + 0x0d;
-                    let car = carousel::Carousel::build(&files, 1, *v, pid, remux::OC_KBPS * 1000.0);
-                    crate::logln!(
-                        "[mheg] {}: {} page(s), {} files, {:.0} kB carousel (one cycle every {:.1}s)",
-                        p.name,
-                        app.pages.len(),
-                        files.len(),
-                        car.bytes as f64 / 1000.0,
-                        car.packets.len() as f64 * 1504.0 / (remux::OC_KBPS * 1000.0)
-                    );
-                    Some((pid, 1, car))
-                }
-                Err(e) => {
-                    crate::logln!("[mheg] {}: {e:#}", p.name);
-                    None
-                }
-            },
+        self.stop_carousel(p.service_id);
+        let Some((app, base)) = p.mheg.clone() else {
+            self.remux.set_carousel(p.service_id, None);
+            return;
         };
-        self.remux.set_carousel(p.service_id, oc);
+        let slot: remux::CarouselSlot = Arc::new(Mutex::new(None));
+        let pid = p.es_pid + 0x0d;
+        self.remux.set_carousel(p.service_id, Some((pid, 1, slot.clone(), app.kbps() * 1000.0)));
+        let v = self.oc_versions.entry(p.service_id).or_insert(0);
+        *v = (*v + 1) % 32;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.oc_workers.insert(p.service_id, stop.clone());
+        let job = CarouselJob { app, base, ffmpeg: self.ffmpeg.clone(), video: !matches!(p.service_type, 0x02 | 0x0a), name: p.name.clone(), version: *v, pid, slot, stop };
+        std::thread::spawn(move || job.run());
+    }
+
+    fn stop_carousel(&mut self, sid: u16) {
+        if let Some(stop) = self.oc_workers.remove(&sid) {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Apply a new line-up: only channels whose encoding changed are restarted.
@@ -338,6 +337,7 @@ impl Mux {
                 crate::logln!("[mux] {}: stopping encoder", r.planned.name);
                 r.stop();
                 self.remux.remove_input(r.planned.service_id);
+                self.stop_carousel(r.planned.service_id);
                 changed += 1;
             }
         }
@@ -363,11 +363,104 @@ impl Mux {
         for r in &self.runners {
             r.stop();
         }
+        for stop in self.oc_workers.values() {
+            stop.store(true, Ordering::Relaxed);
+        }
     }
 }
 
 impl Drop for Mux {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+/// Builds a channel's MHEG app into a carousel, then keeps fetching its live pictures and
+/// sends a new build (only the changed modules get a new version) when one changes.
+struct CarouselJob {
+    app: mheg::MhegApp,
+    base: Option<std::path::PathBuf>,
+    ffmpeg: String,
+    video: bool,
+    name: String,
+    version: u8,
+    pid: u16,
+    slot: remux::CarouselSlot,
+    stop: Arc<AtomicBool>,
+}
+
+impl CarouselJob {
+    fn run(self) {
+        let rate = self.app.kbps() * 1000.0;
+        let built = match mheg::build(&self.app, self.base.as_deref(), &self.ffmpeg, self.video) {
+            Ok(b) => b,
+            Err(e) => {
+                crate::logln!("[mheg] {}: {e:#}", self.name);
+                return;
+            }
+        };
+        for w in &built.warnings {
+            crate::logln!("[mheg] {}: {w}", self.name);
+        }
+        let mut files = built.files;
+        let car = carousel::Carousel::build(&files, 1, self.version, None, self.pid, rate);
+        crate::logln!(
+            "[mheg] {}: {} page(s), {} files, {:.0} kB carousel (one cycle every {:.1}s){}",
+            self.name,
+            self.app.pages.len(),
+            files.len(),
+            car.bytes as f64 / 1000.0,
+            car.packets.len() as f64 * 1504.0 / rate,
+            if built.live.is_empty() { String::new() } else { format!(", {} live picture(s)", built.live.len()) }
+        );
+        if self.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        *self.slot.lock().unwrap() = Some(car.clone());
+        let mut prev = car;
+        let live = built.live;
+        if live.is_empty() {
+            return;
+        }
+        let start = std::time::Instant::now();
+        let mut due: Vec<std::time::Instant> = live.iter().map(|l| start + std::time::Duration::from_secs(l.refresh.max(5) as u64)).collect();
+        let mut failing = vec![false; live.len()];
+        while !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let now = std::time::Instant::now();
+            let mut changed = Vec::new();
+            for (k, l) in live.iter().enumerate() {
+                if now < due[k] || self.stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                due[k] = now + std::time::Duration::from_secs(l.refresh.max(5) as u64);
+                match mheg::fetch_picture(&l.source, None, l.w, l.h, &self.ffmpeg) {
+                    Ok(d) => {
+                        if failing[k] {
+                            crate::logln!("[mheg] {}: {} works again", self.name, l.source);
+                            failing[k] = false;
+                        }
+                        if let Some(f) = files.iter_mut().find(|f| f.name == l.file) {
+                            if f.data != d {
+                                f.data = d;
+                                changed.push(l.file.clone());
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if !failing[k] {
+                            crate::logln!("[mheg] {}: could not fetch {}: {e:#} (keeping the last picture)", self.name, l.source);
+                            failing[k] = true;
+                        }
+                    }
+                }
+            }
+            if !changed.is_empty() && !self.stop.load(Ordering::Relaxed) {
+                let car = carousel::Carousel::build(&files, 1, self.version, Some(&prev), self.pid, rate);
+                *self.slot.lock().unwrap() = Some(car.clone());
+                prev = car;
+                crate::logln!("[mheg] {}: updated {} on air", self.name, changed.join(", "));
+            }
+        }
     }
 }

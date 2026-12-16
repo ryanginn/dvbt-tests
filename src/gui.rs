@@ -208,6 +208,12 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("centre").show(ui, |ui| self.channels_ui(ui));
         });
+
+        // ---------------- MHEG page editor (a window over everything)
+        let base = self.base_dir();
+        if let Some(s) = self.cfg.services.get_mut(self.selected) {
+            self.dirty |= crate::mheg_gui::window(&ctx, s, base.as_deref());
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -836,7 +842,35 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
         });
     });
     egui::CollapsingHeader::new("Interactive pages (MHEG-5)").id_salt("mheg").show(ui, |ui| {
-        ch |= mheg_editor(ui, s, base.clone());
+        let mut on = s.mheg.is_some();
+        if ui
+            .checkbox(&mut on, "Broadcast an interactive app on this channel")
+            .on_hover_text("Pages your TV shows with the red button (TV) or straight away (radio). Needs a TV with MHEG-5 (UK Freeview / Saorview).")
+            .changed()
+        {
+            s.mheg = if on {
+                let mut app = dvbt_tx::mux::mheg::MhegApp::default();
+                if s.kind == Kind::Radio {
+                    app.start = "immediate".into();
+                }
+                Some(app)
+            } else {
+                None
+            };
+            ch = true;
+            if on {
+                crate::mheg_gui::open(ui.ctx());
+            }
+        }
+        if let Some(app) = &s.mheg {
+            ui.horizontal(|ui| {
+                if ui.button("Open the page editor…").clicked() {
+                    crate::mheg_gui::open(ui.ctx());
+                }
+                let how = if app.start == "immediate" { "opens straight away" } else { "opens with the red button" };
+                ui.label(RichText::new(format!("{} page(s), {how}, {} kbit/s.", app.pages.len(), app.bitrate)).weak());
+            });
+        }
     });
     egui::CollapsingHeader::new("Advanced").id_salt("adv").show(ui, |ui| {
         egui::Grid::new("adv_g").num_columns(2).show(ui, |ui| {
@@ -865,404 +899,4 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
         });
     });
     ch
-}
-
-fn colour_picker(ui: &mut egui::Ui, value: &mut String, allow_transparent: bool) -> bool {
-    let mut ch = false;
-    let transparent = value.trim().eq_ignore_ascii_case("transparent");
-    let mut rgb = dvbt_tx::mux::mheg::parse_colour(value).map(|c| [c[0], c[1], c[2]]).unwrap_or([0, 0, 0]);
-    ui.horizontal(|ui| {
-        ui.add_enabled_ui(!transparent, |ui| {
-            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                *value = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-                ch = true;
-            }
-        });
-        if allow_transparent {
-            let mut t = transparent;
-            if ui.checkbox(&mut t, "transparent (video shows through)").changed() {
-                *value = if t { "transparent".into() } else { "#000040".into() };
-                ch = true;
-            }
-        }
-    });
-    ch
-}
-
-/// Page builder for a channel's MHEG-5 app, with a preview of the selected page.
-fn mheg_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> bool {
-    use dvbt_tx::mux::mheg::{MhegApp, MhegPage};
-    let mut ch = false;
-    let mut on = s.mheg.is_some();
-    if ui
-        .checkbox(&mut on, "Broadcast an interactive app on this channel")
-        .on_hover_text("Pages your TV shows with the red button (TV) or straight away (radio). Needs a TV with MHEG-5 (UK Freeview / Saorview).")
-        .changed()
-    {
-        s.mheg = if on {
-            let mut app = MhegApp::default();
-            if s.kind == Kind::Radio {
-                app.start = "immediate".into();
-                app.pages[0].seconds = 10;
-            }
-            Some(app)
-        } else {
-            None
-        };
-        ch = true;
-    }
-    let Some(app) = s.mheg.as_mut() else { return ch };
-    let sel_id = ui.make_persistent_id(("mheg_sel", s.service_id, s.lcn));
-    let mut sel: usize = ui.data(|d| d.get_temp(sel_id)).unwrap_or(0);
-    egui::Grid::new("mheg_app").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        ui.label("Starts");
-        ui.horizontal(|ui| {
-            for (v, l) in [("red_button", "with a \"Press RED\" prompt over the video"), ("immediate", "straight away, full screen (radio)")] {
-                if ui.selectable_label(app.start == v, l).clicked() {
-                    app.start = v.into();
-                    ch = true;
-                }
-            }
-        });
-        ui.end_row();
-        if app.start != "immediate" {
-            ui.label("Prompt");
-            ui.horizontal(|ui| {
-                ch |= ui.add(egui::TextEdit::singleline(&mut app.prompt).desired_width(160.0)).changed();
-                ui.label("shown for");
-                ch |= ui.add(egui::DragValue::new(&mut app.prompt_seconds).range(1..=600).suffix(" s")).changed();
-            });
-            ui.end_row();
-        }
-    });
-    ui.add_space(4.0);
-    let n = app.pages.len();
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Pages:");
-        for i in 0..n {
-            let t = &app.pages[i].title;
-            let label = if t.trim().is_empty() { format!("{}", i + 1) } else { format!("{} {}", i + 1, t.chars().take(12).collect::<String>()) };
-            if ui.selectable_label(sel == i, label).clicked() {
-                sel = i;
-            }
-        }
-        if ui.button("+ Page").clicked() {
-            app.pages.push(MhegPage { title: format!("Page {}", n + 1), text: String::new(), red: Some(1), ..MhegPage::default() });
-            sel = app.pages.len() - 1;
-            ch = true;
-        }
-    });
-    sel = sel.min(app.pages.len().saturating_sub(1));
-    if app.pages.is_empty() {
-        app.pages.push(MhegPage::default());
-        ch = true;
-    }
-    let n = app.pages.len();
-    ui.horizontal(|ui| {
-        if ui.add_enabled(sel > 0, egui::Button::new("Move left")).clicked() {
-            app.pages.swap(sel, sel - 1);
-            sel -= 1;
-            ch = true;
-        }
-        if ui.add_enabled(sel + 1 < n, egui::Button::new("Move right")).clicked() {
-            app.pages.swap(sel, sel + 1);
-            sel += 1;
-            ch = true;
-        }
-        if ui.add_enabled(n > 1, egui::Button::new("Delete page")).clicked() {
-            app.pages.remove(sel);
-            // keep key links pointing at the same pages
-            for p in app.pages.iter_mut() {
-                for k in [&mut p.red, &mut p.green, &mut p.yellow, &mut p.blue] {
-                    *k = match *k {
-                        Some(t) if t == sel + 1 => None,
-                        Some(t) if t > sel + 1 => Some(t - 1),
-                        x => x,
-                    };
-                }
-            }
-            sel = sel.min(app.pages.len() - 1);
-            ch = true;
-        }
-    });
-    let n = app.pages.len();
-    let titles: Vec<String> = app.pages.iter().enumerate().map(|(i, p)| format!("{} {}", i + 1, p.title)).collect();
-    let p = &mut app.pages[sel];
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            egui::Grid::new("mheg_page").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("Title");
-                ch |= ui.add(egui::TextEdit::singleline(&mut p.title).desired_width(300.0)).changed();
-                ui.end_row();
-                ui.label("Text");
-                ch |= ui.add(egui::TextEdit::multiline(&mut p.text).desired_width(300.0).desired_rows(4)).changed();
-                ui.end_row();
-                ui.label("Picture");
-                ui.horizontal(|ui| {
-                    let mut t = p.image.clone().unwrap_or_default();
-                    if ui.add(egui::TextEdit::singleline(&mut t).desired_width(180.0).hint_text("(none) png/jpg")).changed() {
-                        p.image = if t.trim().is_empty() { None } else { Some(t) };
-                        ch = true;
-                    }
-                    if ui.button("Choose…").clicked() {
-                        let mut d = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg"]);
-                        if let Some(b) = &base {
-                            d = d.set_directory(b);
-                        }
-                        if let Some(f) = d.pick_file() {
-                            p.image = Some(f.to_string_lossy().to_string());
-                            ch = true;
-                        }
-                    }
-                    if p.image.is_some() && ui.button("Clear").clicked() {
-                        p.image = None;
-                        ch = true;
-                    }
-                });
-                ui.end_row();
-                if let Some((ax, ay, aw, ah, _)) = picture_layout(ui.ctx(), p, base.as_deref()) {
-                    ui.label("Picture place");
-                    ui.horizontal(|ui| {
-                        let mut manual = p.image_x.is_some() || p.image_y.is_some();
-                        if ui
-                            .checkbox(&mut manual, "set by hand")
-                            .on_hover_text("Top-left corner on the 720x576 screen. You can also drag the picture in the preview.")
-                            .changed()
-                        {
-                            (p.image_x, p.image_y) = if manual { (Some(ax as i32), Some(ay as i32)) } else { (None, None) };
-                            ch = true;
-                        }
-                        if let (Some(x), Some(y)) = (p.image_x.as_mut(), p.image_y.as_mut()) {
-                            ch |= ui.add(egui::DragValue::new(x).range(-700..=715).prefix("x ")).changed();
-                            ch |= ui.add(egui::DragValue::new(y).range(-570..=570).prefix("y ")).changed();
-                        } else {
-                            ui.label(RichText::new("(automatic)").weak());
-                        }
-                    });
-                    ui.end_row();
-                    ui.label("Picture size");
-                    ui.horizontal(|ui| {
-                        let mut manual = p.image_w.is_some() || p.image_h.is_some();
-                        if ui
-                            .checkbox(&mut manual, "set by hand")
-                            .on_hover_text("The picture is scaled to fit this box, keeping its shape.")
-                            .changed()
-                        {
-                            (p.image_w, p.image_h) = if manual { (Some(aw), Some(ah)) } else { (None, None) };
-                            ch = true;
-                        }
-                        if let (Some(w), Some(h)) = (p.image_w.as_mut(), p.image_h.as_mut()) {
-                            ch |= ui.add(egui::DragValue::new(w).range(8..=720).prefix("w ")).changed();
-                            ch |= ui.add(egui::DragValue::new(h).range(8..=576).prefix("h ")).changed();
-                        } else {
-                            ui.label(RichText::new(format!("(automatic, {aw}x{ah})")).weak());
-                        }
-                    });
-                    ui.end_row();
-                }
-                ui.label("Background");
-                ch |= colour_picker(ui, &mut p.background, true);
-                ui.end_row();
-                ui.label("Title colour");
-                ch |= colour_picker(ui, &mut p.title_colour, false);
-                ui.end_row();
-                ui.label("Text colour");
-                ch |= colour_picker(ui, &mut p.text_colour, false);
-                ui.end_row();
-                ui.label("Next page after");
-                ui.horizontal(|ui| {
-                    let mut auto = p.seconds > 0;
-                    if ui.checkbox(&mut auto, "").changed() {
-                        p.seconds = if auto { 10 } else { 0 };
-                        ch = true;
-                    }
-                    if p.seconds > 0 {
-                        ch |= ui.add(egui::DragValue::new(&mut p.seconds).range(1..=3600).suffix(" s")).changed();
-                    } else {
-                        ui.label(RichText::new("(stays until a key is pressed)").weak());
-                    }
-                });
-                ui.end_row();
-                for (name, key) in [("Red key", &mut p.red), ("Green key", &mut p.green), ("Yellow key", &mut p.yellow), ("Blue key", &mut p.blue)] {
-                    ui.label(name);
-                    let cur = key.map(|t| titles.get(t - 1).cloned().unwrap_or_default()).unwrap_or_else(|| "(nothing)".into());
-                    egui::ComboBox::new(("mheg_key", name), "").selected_text(cur).width(200.0).show_ui(ui, |ui| {
-                        if ui.selectable_label(key.is_none(), "(nothing)").clicked() {
-                            *key = None;
-                            ch = true;
-                        }
-                        for i in 0..n {
-                            if ui.selectable_label(*key == Some(i + 1), &titles[i]).clicked() {
-                                *key = Some(i + 1);
-                                ch = true;
-                            }
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
-        });
-        ch |= mheg_preview(ui, p, &titles, base.as_deref());
-    });
-    ui.data_mut(|d| d.insert_temp(sel_id, sel));
-    ch
-}
-
-/// A page picture decoded for the preview (texture and its real size), cached per file.
-fn preview_picture(ctx: &egui::Context, path: &std::path::Path) -> Option<(egui::TextureHandle, u32, u32)> {
-    let id = egui::Id::NULL.with(("mheg_picture", path.to_path_buf()));
-    if let Some(v) = ctx.data(|d| d.get_temp::<Option<(egui::TextureHandle, u32, u32)>>(id)) {
-        return v;
-    }
-    // decode with ffmpeg to PPM (its header gives the size); no image crate needed
-    let v = (|| {
-        let o = dvbt_tx::mux::no_window(&mut std::process::Command::new(dvbt_tx::mux::ffmpeg_bin()))
-            .args(["-v", "error", "-i"])
-            .arg(path)
-            .args(["-frames:v", "1", "-vf", "scale='min(1440,iw)':'min(1152,ih)':force_original_aspect_ratio=decrease", "-f", "image2pipe", "-c:v", "ppm", "-pix_fmt", "rgb24", "-"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        let d = o.stdout;
-        // P6\n<w> <h>\n255\n<rgb>
-        let mut fields = Vec::new();
-        let mut pos = 0;
-        while fields.len() < 4 && pos < d.len() {
-            while pos < d.len() && d[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            let st = pos;
-            while pos < d.len() && !d[pos].is_ascii_whitespace() {
-                pos += 1;
-            }
-            fields.push(String::from_utf8_lossy(&d[st..pos]).to_string());
-        }
-        if fields.len() < 4 || fields[0] != "P6" {
-            return None;
-        }
-        let (w, h): (usize, usize) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
-        let px = d.get(pos + 1..pos + 1 + w * h * 3)?;
-        let img = egui::ColorImage::from_rgb([w, h], px);
-        let tex = ctx.load_texture(format!("mheg {}", path.display()), img, egui::TextureOptions::LINEAR);
-        // the real picture size, as the builder sees it (only larger ones were shrunk above)
-        let size = probe_picture_size(path).unwrap_or((w as u32, h as u32));
-        Some((tex, size.0, size.1))
-    })();
-    ctx.data_mut(|d| d.insert_temp(id, v.clone()));
-    v
-}
-
-/// Width and height of a PNG or JPEG, read from its header.
-fn probe_picture_size(path: &std::path::Path) -> Option<(u32, u32)> {
-    let d = std::fs::read(path).ok()?;
-    if d.len() > 24 && &d[1..4] == b"PNG" {
-        return Some((u32::from_be_bytes(d[16..20].try_into().ok()?), u32::from_be_bytes(d[20..24].try_into().ok()?)));
-    }
-    if d.len() > 4 && d[0] == 0xff && d[1] == 0xd8 {
-        let mut i = 2;
-        while i + 9 < d.len() {
-            if d[i] != 0xff {
-                i += 1;
-                continue;
-            }
-            let m = d[i + 1];
-            let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
-            if (0xc0..=0xcf).contains(&m) && m != 0xc4 && m != 0xc8 && m != 0xcc {
-                return Some((u16::from_be_bytes([d[i + 7], d[i + 8]]) as u32, u16::from_be_bytes([d[i + 5], d[i + 6]]) as u32));
-            }
-            i += 2 + len;
-        }
-    }
-    None
-}
-
-/// Where the page's picture goes (x, y, w, h) using the builder's own layout rules.
-fn picture_layout(ctx: &egui::Context, p: &dvbt_tx::mux::mheg::MhegPage, base: Option<&std::path::Path>) -> Option<(i64, i64, u32, u32, Option<egui::TextureHandle>)> {
-    use dvbt_tx::mux::mheg;
-    let img = p.image.as_deref().filter(|s| !s.trim().is_empty())?;
-    let path = match base {
-        Some(b) if std::path::Path::new(img).is_relative() => b.join(img),
-        _ => PathBuf::from(img),
-    };
-    let pic = preview_picture(ctx, &path);
-    let src = pic.as_ref().map(|t| (t.1, t.2)).unwrap_or((600, 400));
-    let (bx, enlarge) = mheg::picture_box(p);
-    let (w, h) = mheg::fit(src, bx, enlarge);
-    let (x, y) = mheg::picture_pos(p, w, h);
-    Some((x, y, w, h, pic.map(|t| t.0)))
-}
-
-/// 720x576 preview of a page. The picture can be dragged to place it.
-fn mheg_preview(ui: &mut egui::Ui, p: &mut dvbt_tx::mux::mheg::MhegPage, titles: &[String], base: Option<&std::path::Path>) -> bool {
-    use dvbt_tx::mux::mheg::{self, parse_colour};
-    let mut changed = false;
-    let scale = 0.5;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(720.0 * scale, 576.0 * scale), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    let c = |s: &str| {
-        let v = parse_colour(s).unwrap_or([0, 0, 0, 0xff]);
-        if v[3] == 0xff { None } else { Some(Color32::from_rgb(v[0], v[1], v[2])) }
-    };
-    let at = |x: f32, y: f32| rect.min + egui::vec2(x * scale, y * scale);
-    painter.rect_filled(rect, 0.0, c(&p.background).unwrap_or(Color32::from_gray(60)));
-    if c(&p.background).is_none() {
-        painter.text(rect.center(), egui::Align2::CENTER_CENTER, "(video)", egui::FontId::proportional(14.0), Color32::from_gray(120));
-    }
-    if !p.title.trim().is_empty() {
-        painter.text(at(60.0, 46.0), egui::Align2::LEFT_TOP, &p.title, egui::FontId::proportional(36.0 * scale), c(&p.title_colour).unwrap_or(Color32::YELLOW));
-    }
-    let mut pic = None;
-    if let Some((x, y, w, h, tex)) = picture_layout(ui.ctx(), p, base) {
-        let r = egui::Rect::from_min_size(at(x as f32, y as f32), egui::vec2(w as f32 * scale, h as f32 * scale));
-        match &tex {
-            Some(t) => {
-                painter.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-            }
-            None => {
-                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, Color32::from_gray(160)), egui::StrokeKind::Inside);
-                painter.text(r.center(), egui::Align2::CENTER_CENTER, "(picture not found)", egui::FontId::proportional(12.0), Color32::from_gray(200));
-            }
-        }
-        let resp = ui.interact(r.intersect(rect), ui.make_persistent_id("mheg_picture_drag"), egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
-        if resp.hovered() || resp.dragged() {
-            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(0x40, 0x90, 0xff)), egui::StrokeKind::Outside);
-        }
-        // absolute: start position + pointer movement since the drag began (a frame can
-        // run twice, so adding per-frame deltas would overshoot)
-        let sid = ui.make_persistent_id("mheg_picture_drag_start");
-        if resp.drag_started() {
-            if let Some(ptr) = resp.interact_pointer_pos() {
-                ui.data_mut(|m| m.insert_temp(sid, (ptr, x as i32, y as i32)));
-            }
-        }
-        if resp.dragged() {
-            let start: Option<(egui::Pos2, i32, i32)> = ui.data(|d| d.get_temp(sid));
-            if let (Some((p0, x0, y0)), Some(ptr)) = (start, resp.interact_pointer_pos()) {
-                let d = (ptr - p0) / scale;
-                let nx = (x0 + d.x.round() as i32).clamp(-(w as i32) + 8, 712);
-                let ny = (y0 + d.y.round() as i32).clamp(-(h as i32) + 8, 568);
-                if p.image_x != Some(nx) || p.image_y != Some(ny) {
-                    p.image_x = Some(nx);
-                    p.image_y = Some(ny);
-                    changed = true;
-                }
-            }
-        }
-        pic = Some((y, h));
-    }
-    let y = mheg::text_top(p, pic) as f32;
-    if !p.text.trim().is_empty() {
-        let galley = painter.layout(p.text.clone(), egui::FontId::proportional(24.0 * scale), c(&p.text_colour).unwrap_or(Color32::WHITE), 600.0 * scale);
-        painter.galley(at(60.0, y), galley, Color32::WHITE);
-    }
-    let mut fx = 60.0;
-    for (k, col) in [(p.red, Color32::from_rgb(0xe0, 0x20, 0x20)), (p.green, Color32::from_rgb(0x20, 0xd0, 0x20)), (p.yellow, Color32::from_rgb(0xf0, 0xe0, 0x20)), (p.blue, Color32::from_rgb(0x40, 0x90, 0xff))] {
-        if let Some(t) = k {
-            let label: String = titles.get(t - 1).map(|s| s.split_once(' ').map(|x| x.1).unwrap_or(s).chars().take(14).collect()).unwrap_or_default();
-            painter.text(at(fx, 576.0 - 76.0), egui::Align2::LEFT_TOP, label, egui::FontId::proportional(24.0 * scale), col);
-            fx += 150.0;
-        }
-    }
-    changed
 }

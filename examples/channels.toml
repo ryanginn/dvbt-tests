@@ -28,28 +28,133 @@ video_kbps = 2500
 teletext = "teletext"   # folder of .tti pages, relative to this file
 
 # Interactive pages (MHEG-5): a "Press RED" prompt over the video opens page 1.
-# Easiest to build in the GUI (channel editor > Interactive pages).
+# Easiest to build in the GUI (channel editor > Interactive pages > Open the page editor).
+# Each page is a stack of layers, bottom first: box, text, image, menu, video.
 [service.mheg]
 start = "red_button"
 prompt = "Press RED"
+prompt_seconds = 10
+bitrate = 300                # kbit/s; more = pictures arrive sooner
 
 [[service.mheg.page]]
-title = "Welcome"
-text = "This is an MHEG-5 app broadcast by dvbt-tx.\nGreen: pictures. Yellow: about. Back: return to TV."
+name = "Index"
+background = "#202020"
 green = 2
 yellow = 3
 
-[[service.mheg.page]]
-title = "Pictures"
-image = "slides/slide1.jpg"
-seconds = 6
-red = 1
+[[service.mheg.page.layer]]
+type = "box"
+x = 0
+y = 30
+w = 720
+h = 54
+fill = "#b00000"
+
+[[service.mheg.page.layer]]
+type = "text"
+x = 60
+y = 30
+w = 600
+h = 54
+text = "Test Card: main index"
+size = 31
+valign = "middle"
+
+# the channel's own picture, shrunk to a quarter-screen window
+[[service.mheg.page.layer]]
+type = "video"
+x = 52
+y = 108
+
+[[service.mheg.page.layer]]
+type = "text"
+x = 52
+y = 400
+w = 344
+h = 90
+text = "Arrow keys and OK choose a page. Back returns to TV."
+
+# up/down moves the highlight, OK opens the item's page
+[[service.mheg.page.layer]]
+type = "menu"
+x = 412
+y = 108
+w = 256
+
+[[service.mheg.page.layer.item]]
+label = "Pictures"
+page = 2
+
+[[service.mheg.page.layer.item]]
+label = "About"
+page = 3
 
 [[service.mheg.page]]
-title = "About"
-text = "Pages, colour-key links and pictures are set per channel. Edits go out with Apply changes to air."
+name = "Pictures"
+background = "#00205b"
+red = 1
+seconds = 0
+
+[[service.mheg.page.layer]]
+type = "text"
+x = 60
+y = 40
+w = 600
+h = 46
+text = "Pictures"
+colour = "#ffff00"
+size = 36
+
+# "Loading..." sits under the picture and shows until the picture arrives
+[[service.mheg.page.layer]]
+type = "text"
+x = 60
+y = 110
+w = 340
+h = 255
+text = "Loading..."
+colour = "#8080a0"
+align = "centre"
+valign = "middle"
+
+[[service.mheg.page.layer]]
+type = "image"
+x = 60
+y = 110
+w = 340
+h = 255
+source = "slides/slide1.jpg"
+
+[[service.mheg.page.layer]]
+type = "text"
+x = 420
+y = 110
+w = 250
+h = 300
+text = "Pictures can be files or http(s) URLs, and can be fetched again every few seconds and updated on air (e.g. album art)."
+
+[[service.mheg.page]]
+name = "About"
 background = "transparent"
 red = 1
+
+[[service.mheg.page.layer]]
+type = "box"
+x = 40
+y = 330
+w = 640
+h = 150
+fill = "#000000"
+line = "#ffcc00"
+line_width = 2
+
+[[service.mheg.page.layer]]
+type = "text"
+x = 60
+y = 340
+w = 600
+h = 130
+text = "Pages, layers, menus and colour-key links are set per channel. Edits go out with Apply changes to air."
 
 [[service]]
 name = "Test HD"
@@ -81,12 +186,30 @@ audio_kbps = 128
 start = "immediate"
 
 [[service.mheg.page]]
-image = "slides/slide2.jpg"
+name = "Slide 1"
 seconds = 8
+footer = false
+
+[[service.mheg.page.layer]]
+type = "image"
+x = 0
+y = 0
+w = 720
+h = 576
+source = "slides/slide2.jpg"
 
 [[service.mheg.page]]
-image = "slides/slide3.jpg"
+name = "Slide 2"
 seconds = 8
+footer = false
+
+[[service.mheg.page.layer]]
+type = "image"
+x = 0
+y = 0
+w = 720
+h = 576
+source = "slides/slide3.jpg"
 
 # Examples of real feeds (uncomment and edit):
 #

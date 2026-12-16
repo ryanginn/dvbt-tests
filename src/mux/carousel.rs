@@ -99,29 +99,52 @@ fn msg_header(message_id: u16, id: u32, body: &[u8]) -> Vec<u8> {
 }
 
 /// The packets of one carousel cycle, ready to send on `pid` in order.
+#[derive(Clone)]
 pub struct Carousel {
     pub packets: Vec<[u8; 188]>,
     pub bytes: usize,
+    /// module contents and versions (index = module id; 0 unused), to version the next build
+    modules: Vec<Vec<u8>>,
+    module_versions: Vec<u8>,
+    dii_version: u16,
+}
+
+/// A file for the carousel's root directory.
+pub struct File {
+    pub name: String,
+    pub data: Vec<u8>,
+    /// put it in a module of its own, so updating it does not touch the others
+    /// (for pictures that change while the app runs)
+    pub own_module: bool,
 }
 
 impl Carousel {
-    /// `files`: (name, content) placed in the root directory. `version` should change whenever
-    /// the content does (receivers then reload). `bitrate` is used for the timeout fields.
-    pub fn build(files: &[(String, Vec<u8>)], carousel_id: u32, version: u8, pid: u16, bitrate: f64) -> Carousel {
+    /// `files` are placed in the root directory. Without `prev`, every module gets `version`;
+    /// with the carousel this one replaces, only modules whose content changed get a new
+    /// version, so receivers reload just those. `bitrate` is used for the timeout fields.
+    pub fn build(files: &[File], carousel_id: u32, version: u8, prev: Option<&Carousel>, pid: u16, bitrate: f64) -> Carousel {
         let version = version & 0x1f;
-        let total: usize = files.iter().map(|f| f.1.len() + 64).sum::<usize>() + 256;
+        let dii_version: u16 = match prev {
+            Some(p) => (p.dii_version + 1) & 0x3fff,
+            None => version as u16,
+        };
+        let total: usize = files.iter().map(|f| f.data.len() + 64).sum::<usize>() + 256;
         // generous timeouts: several cycles at the carousel's rate
         let cycle_us = (total as f64 * 8.0 / bitrate * 1e6) as u64;
         let timeout = (cycle_us * 4 + 5_000_000).min(u32::MAX as u64) as u32;
-        let dii_tid: u32 = 0x8000_0000 | ((version as u32) << 16) | 0x0002;
-        let dsi_tid: u32 = 0x8000_0000 | ((version as u32) << 16);
+        let dii_tid: u32 = 0x8000_0000 | ((dii_version as u32) << 16) | 0x0002;
+        let dsi_tid: u32 = 0x8000_0000 | ((dii_version as u32) << 16);
 
         // assign objects to modules: module 1 holds the service gateway and small files
         let mut objs: Vec<Obj> = Vec::new();
         let mut module_fill: Vec<usize> = vec![0, 2048]; // index = module id; module 1 starts with the SRG
-        for (i, (name, data)) in files.iter().enumerate() {
+        // files with modules of their own go after the shared modules, so the numbering of
+        // the shared ones does not depend on them
+        let order: Vec<usize> = (0..files.len()).filter(|&i| !files[i].own_module).chain((0..files.len()).filter(|&i| files[i].own_module)).collect();
+        for &i in &order {
+            let (name, data) = (&files[i].name, &files[i].data);
             let size = data.len() + name.len() + 64;
-            let module = if size > MAX_MODULE - 4096 {
+            let module = if size > MAX_MODULE - 4096 || files[i].own_module {
                 module_fill.push(size);
                 (module_fill.len() - 1) as u16
             } else if let Some(m) = (1..module_fill.len()).find(|&m| module_fill[m] + size <= MAX_MODULE && module_fill[m] + size <= MAX_MODULE) {
@@ -161,6 +184,16 @@ impl Carousel {
         for o in &objs {
             modules[o.module as usize].extend(&o.body);
         }
+        let module_versions: Vec<u8> = (0..modules.len())
+            .map(|m| match prev {
+                None => version,
+                Some(p) => match (p.modules.get(m), p.module_versions.get(m)) {
+                    (Some(old), Some(&v)) if *old == modules[m] => v,
+                    (_, Some(&v)) => v.wrapping_add(1),
+                    _ => version,
+                },
+            })
+            .collect();
 
         // DSI
         let mut sgi = ior(b"srg\0", carousel_id, 1, 1, dii_tid, timeout);
@@ -185,7 +218,7 @@ impl Carousel {
         for (m, data) in modules.iter().enumerate().skip(1) {
             dii.extend(u16b(m as u16));
             dii.extend(u32b(data.len() as u32));
-            dii.push(version);
+            dii.push(module_versions[m]);
             let mut mi = Vec::new();
             mi.extend(u32b(timeout)); // moduleTimeOut
             mi.extend(u32b(timeout)); // blockTimeOut
@@ -210,11 +243,11 @@ impl Carousel {
             for (b, chunk) in blocks.iter().enumerate() {
                 let mut p = Vec::new();
                 p.extend(u16b(m as u16));
-                p.push(version);
+                p.push(module_versions[m]);
                 p.push(0xff);
                 p.extend(u16b(b as u16));
                 p.extend(*chunk);
-                ddbs.push(section(0x3c, m as u16, version, b as u8, last, &msg_header(0x1003, carousel_id, &p)));
+                ddbs.push(section(0x3c, m as u16, module_versions[m] & 0x1f, b as u8, last, &msg_header(0x1003, carousel_id, &p)));
             }
         }
 
@@ -234,7 +267,7 @@ impl Carousel {
             bytes += s.len();
             packets.extend(si::packetize(pid, s, &mut cc));
         }
-        Carousel { packets, bytes }
+        Carousel { packets, bytes, modules, module_versions, dii_version }
     }
 }
 

@@ -1,8 +1,10 @@
 //! MHEG-5 application builder (ISO/IEC 13522-5, ETSI ES 202 184 profile).
 //!
-//! A channel's app is a list of pages. Each page becomes an MHEG-5 Scene with an optional
-//! background, a title, wrapped body text, an optional PNG picture, colour-key links to other
-//! pages, and an optional timer that moves on to the next page (for radio slideshows).
+//! A channel's app is a list of pages. Each page becomes an MHEG-5 Scene: a background, then
+//! its layers from the bottom up (boxes, text, pictures, a highlighted menu, and a mini-view
+//! of the channel's own video), colour-key links to other pages, and an optional timer that
+//! moves on to the next page (radio slideshows). Pictures can come from a URL and be fetched
+//! again every few seconds; the TV then reloads them without restarting the app.
 //! TV channels start with a small "Press RED" prompt over the video; radio channels start
 //! straight on page 1. The objects are encoded in ASN.1 BER and returned as carousel files.
 
@@ -23,46 +25,58 @@ pub struct MhegApp {
     /// seconds the prompt stays visible (red still works after it hides)
     #[serde(default = "d_prompt_secs")]
     pub prompt_seconds: u32,
+    /// how much of the multiplex the app's carousel uses, in kbit/s: more makes pictures
+    /// arrive sooner
+    #[serde(default = "d_bitrate")]
+    pub bitrate: u32,
     #[serde(default, rename = "page")]
     pub pages: Vec<MhegPage>,
 }
 fn d_start() -> String { "red_button".into() }
 fn d_prompt() -> String { "Press RED".into() }
 fn d_prompt_secs() -> u32 { 10 }
+fn d_bitrate() -> u32 { 250 }
+fn d_true() -> bool { true }
 
 impl Default for MhegApp {
     fn default() -> Self {
-        MhegApp { start: d_start(), prompt: d_prompt(), prompt_seconds: d_prompt_secs(), pages: vec![MhegPage::default()] }
+        MhegApp { start: d_start(), prompt: d_prompt(), prompt_seconds: d_prompt_secs(), bitrate: d_bitrate(), pages: vec![MhegPage::default()] }
+    }
+}
+
+impl MhegApp {
+    /// Carousel bitrate in kbit/s (TS level), kept to a sensible range.
+    pub fn kbps(&self) -> f64 {
+        self.bitrate.clamp(50, 4000) as f64
+    }
+
+    /// Turns pages in the older single-title/text/picture format into layers.
+    pub fn upgrade(&mut self) {
+        for p in &mut self.pages {
+            p.upgrade();
+        }
+    }
+    /// Reads an app exported with `export` (a TOML file).
+    pub fn import(path: &Path) -> Result<MhegApp> {
+        let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut a: MhegApp = toml::from_str(&s).context("not an MHEG app file")?;
+        a.upgrade();
+        Ok(a)
+    }
+    pub fn export(&self, path: &Path) -> Result<()> {
+        let s = toml::to_string_pretty(self)?;
+        std::fs::write(path, s).with_context(|| format!("writing {}", path.display()))
     }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct MhegPage {
+    /// shown in the editor, and as the label of keys and menu items that open this page
     #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub text: String,
-    /// picture file (png/jpg; converted and shrunk to fit if needed)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<String>,
-    /// picture position (top-left, in the 720x576 screen); unset = automatic layout
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_x: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_y: Option<i32>,
-    /// picture size: it is scaled to fit this box, keeping its shape; unset = automatic
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_w: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_h: Option<u32>,
+    pub name: String,
     /// "#rrggbb" or "transparent" (video shows through)
     #[serde(default = "d_bg")]
     pub background: String,
-    #[serde(default = "d_title_colour")]
-    pub title_colour: String,
-    #[serde(default = "d_text_colour")]
-    pub text_colour: String,
     /// move on to the next page after this many seconds (0 = stay)
     #[serde(default)]
     pub seconds: u32,
@@ -75,30 +89,314 @@ pub struct MhegPage {
     pub yellow: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blue: Option<usize>,
+    /// draw the colour-key labels along the bottom
+    #[serde(default = "d_true")]
+    pub footer: bool,
+    /// bottom first
+    #[serde(default, rename = "layer")]
+    pub layers: Vec<Layer>,
+
+    // older format, converted into layers by `upgrade`
+    #[serde(default, skip_serializing)]
+    title: Option<String>,
+    #[serde(default, skip_serializing)]
+    text: Option<String>,
+    #[serde(default, skip_serializing)]
+    image: Option<String>,
+    #[serde(default, skip_serializing)]
+    image_x: Option<i32>,
+    #[serde(default, skip_serializing)]
+    image_y: Option<i32>,
+    #[serde(default, skip_serializing)]
+    image_w: Option<u32>,
+    #[serde(default, skip_serializing)]
+    image_h: Option<u32>,
+    #[serde(default, skip_serializing)]
+    title_colour: Option<String>,
+    #[serde(default, skip_serializing)]
+    text_colour: Option<String>,
 }
 fn d_bg() -> String { "#000040".into() }
-fn d_title_colour() -> String { "#ffff00".into() }
-fn d_text_colour() -> String { "#ffffff".into() }
 
 impl Default for MhegPage {
     fn default() -> Self {
         MhegPage {
-            title: "Welcome".into(),
-            text: "This page is broadcast as an MHEG-5 application.".into(),
-            image: None,
-            image_x: None,
-            image_y: None,
-            image_w: None,
-            image_h: None,
+            name: "Welcome".into(),
             background: d_bg(),
-            title_colour: d_title_colour(),
-            text_colour: d_text_colour(),
             seconds: 0,
             red: None,
             green: None,
             yellow: None,
             blue: None,
+            footer: true,
+            layers: vec![
+                Layer::Text(TextLayer { x: 60, y: 46, w: 600, h: 46, text: "Welcome".into(), colour: "#ffff00".into(), size: 36, align: "left".into(), valign: "top".into() }),
+                Layer::Text(TextLayer { x: 60, y: 102, w: 600, h: 380, text: "This page is broadcast as an MHEG-5 application.".into(), ..TextLayer::default() }),
+            ],
+            title: None,
+            text: None,
+            image: None,
+            image_x: None,
+            image_y: None,
+            image_w: None,
+            image_h: None,
+            title_colour: None,
+            text_colour: None,
         }
+    }
+}
+
+impl MhegPage {
+    pub fn empty(name: &str) -> MhegPage {
+        MhegPage { name: name.into(), layers: Vec::new(), ..MhegPage::default() }
+    }
+
+    fn upgrade(&mut self) {
+        let title = self.title.take().unwrap_or_default();
+        let text = self.text.take().unwrap_or_default();
+        let image = self.image.take().filter(|s| !s.trim().is_empty());
+        let (tc, bc) = (self.title_colour.take(), self.text_colour.take());
+        let (ix, iy, iw, ih) = (self.image_x.take(), self.image_y.take(), self.image_w.take(), self.image_h.take());
+        if title.trim().is_empty() && text.trim().is_empty() && image.is_none() {
+            return;
+        }
+        if self.name.is_empty() {
+            self.name = title.clone();
+        }
+        let alone = title.trim().is_empty() && text.trim().is_empty();
+        let mut y = 46;
+        if !title.trim().is_empty() {
+            self.layers.push(Layer::Text(TextLayer {
+                x: 60,
+                y,
+                w: 600,
+                h: 46,
+                text: title.clone(),
+                colour: tc.unwrap_or_else(|| "#ffff00".into()),
+                size: 36,
+                ..TextLayer::default()
+            }));
+            y = 102;
+        }
+        if let Some(src) = image {
+            let (w, h) = match (iw, ih) {
+                (None, None) if alone => (720, 576),
+                (None, None) if text.trim().is_empty() => (600, (576 - 40 - y - 60).max(64)),
+                (None, None) => (600, 300),
+                (w, h) => (w.unwrap_or(720) as i32, h.unwrap_or(576) as i32),
+            };
+            let x = ix.unwrap_or((720 - w) / 2);
+            let py = iy.unwrap_or(if alone { (576 - h) / 2 } else { y });
+            self.layers.push(Layer::Image(ImageLayer { x, y: py, w, h, source: src, refresh: 0 }));
+            if iy.is_none() {
+                y = py + h + 12;
+            }
+        }
+        if !text.trim().is_empty() {
+            self.layers.push(Layer::Text(TextLayer {
+                x: 60,
+                y,
+                w: 600,
+                h: (576 - 90 - y).max(28),
+                text,
+                colour: bc.unwrap_or_else(|| "#ffffff".into()),
+                ..TextLayer::default()
+            }));
+        }
+    }
+
+    /// The page's video mini-view, if it has one.
+    pub fn video(&self) -> Option<&VideoLayer> {
+        self.layers.iter().find_map(|l| if let Layer::Video(v) = l { Some(v) } else { None })
+    }
+}
+
+/// One thing drawn on a page. Layers are drawn in order, so later ones cover earlier ones.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Layer {
+    Box(BoxLayer),
+    Text(TextLayer),
+    Image(ImageLayer),
+    Menu(MenuLayer),
+    Video(VideoLayer),
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct BoxLayer {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// "#rrggbb" or "transparent"
+    #[serde(default = "d_box_fill")]
+    pub fill: String,
+    #[serde(default = "d_transparent")]
+    pub line: String,
+    #[serde(default)]
+    pub line_width: u32,
+}
+fn d_box_fill() -> String { "#c00000".into() }
+fn d_transparent() -> String { "transparent".into() }
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct TextLayer {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default = "d_white")]
+    pub colour: String,
+    /// font size in points: 20, 22, 24, 26, 31 or 36 (what UK/Irish TVs have)
+    #[serde(default = "d_size")]
+    pub size: u32,
+    /// "left", "centre" or "right"
+    #[serde(default = "d_left")]
+    pub align: String,
+    /// "top", "middle" or "bottom"
+    #[serde(default = "d_top")]
+    pub valign: String,
+}
+fn d_white() -> String { "#ffffff".into() }
+fn d_size() -> u32 { 24 }
+fn d_left() -> String { "left".into() }
+fn d_top() -> String { "top".into() }
+impl Default for TextLayer {
+    fn default() -> Self {
+        TextLayer { x: 60, y: 102, w: 600, h: 40, text: String::new(), colour: d_white(), size: d_size(), align: d_left(), valign: d_top() }
+    }
+}
+
+/// Font sizes TVs have (ES 202 184 13.4).
+pub const FONT_SIZES: [u32; 6] = [20, 22, 24, 26, 31, 36];
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct ImageLayer {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    /// a png/jpg file, or an http(s) URL of a picture
+    #[serde(default)]
+    pub source: String,
+    /// fetch it again every this many seconds and update it on air (0 = never)
+    #[serde(default)]
+    pub refresh: u32,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct MenuLayer {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    #[serde(default = "d_item_h")]
+    pub item_height: i32,
+    #[serde(default = "d_gap")]
+    pub gap: i32,
+    #[serde(default = "d_size")]
+    pub size: u32,
+    #[serde(default = "d_menu_colour")]
+    pub colour: String,
+    #[serde(default = "d_white")]
+    pub text_colour: String,
+    #[serde(default = "d_menu_highlight")]
+    pub highlight: String,
+    #[serde(default = "d_white")]
+    pub highlight_text: String,
+    #[serde(default, rename = "item")]
+    pub items: Vec<MenuItem>,
+}
+fn d_item_h() -> i32 { 40 }
+fn d_gap() -> i32 { 4 }
+fn d_menu_colour() -> String { "#303030".into() }
+fn d_menu_highlight() -> String { "#c00000".into() }
+
+impl MenuLayer {
+    pub fn height(&self) -> i32 {
+        let n = self.items.len().max(1) as i32;
+        n * self.item_height + (n - 1) * self.gap
+    }
+    /// Box of item `i` (0-based).
+    pub fn item_rect(&self, i: usize) -> (i32, i32, i32, i32) {
+        (self.x, self.y + i as i32 * (self.item_height + self.gap), self.w, self.item_height)
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct MenuItem {
+    #[serde(default)]
+    pub label: String,
+    /// page (1-based) OK opens
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
+}
+
+/// The channel's own video, shrunk to a quarter-screen window. Every MHEG TV can do this
+/// size; the edges are masked to hide the picture's overscan (ES 202 184 14.4.4.3).
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct VideoLayer {
+    pub x: i32,
+    pub y: i32,
+}
+pub const VIDEO_W: i32 = 344;
+pub const VIDEO_H: i32 = 284;
+
+impl Layer {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Layer::Box(_) => "Box",
+            Layer::Text(_) => "Text",
+            Layer::Image(_) => "Picture",
+            Layer::Menu(_) => "Menu",
+            Layer::Video(_) => "Channel video",
+        }
+    }
+    /// x, y, w, h on the 720x576 screen
+    pub fn rect(&self) -> (i32, i32, i32, i32) {
+        match self {
+            Layer::Box(l) => (l.x, l.y, l.w, l.h),
+            Layer::Text(l) => (l.x, l.y, l.w, l.h),
+            Layer::Image(l) => (l.x, l.y, l.w, l.h),
+            Layer::Menu(l) => (l.x, l.y, l.w, l.height()),
+            Layer::Video(l) => (l.x, l.y, VIDEO_W, VIDEO_H),
+        }
+    }
+    pub fn set_pos(&mut self, x: i32, y: i32) {
+        match self {
+            Layer::Box(l) => (l.x, l.y) = (x, y),
+            Layer::Text(l) => (l.x, l.y) = (x, y),
+            Layer::Image(l) => (l.x, l.y) = (x, y),
+            Layer::Menu(l) => (l.x, l.y) = (x, y),
+            Layer::Video(l) => (l.x, l.y) = (x & !1, y & !1),
+        }
+    }
+    /// Resizes (the video window has a fixed size; a menu spreads the height over its items).
+    pub fn set_size(&mut self, w: i32, h: i32) {
+        let (w, h) = (w.max(4), h.max(4));
+        match self {
+            Layer::Box(l) => (l.w, l.h) = (w, h),
+            Layer::Text(l) => (l.w, l.h) = (w, h),
+            Layer::Image(l) => (l.w, l.h) = (w, h),
+            Layer::Menu(l) => {
+                l.w = w;
+                let n = l.items.len().max(1) as i32;
+                l.item_height = ((h - (n - 1) * l.gap) / n).max(16);
+            }
+            Layer::Video(_) => {}
+        }
+    }
+    /// One-line description for the layer list.
+    pub fn summary(&self) -> String {
+        let s = match self {
+            Layer::Text(l) => l.text.lines().next().unwrap_or("").to_string(),
+            Layer::Image(l) => Path::new(&l.source).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| l.source.clone()),
+            Layer::Menu(l) => format!("{} items", l.items.len()),
+            _ => String::new(),
+        };
+        let s: String = s.chars().take(24).collect();
+        if s.is_empty() { self.kind().to_string() } else { format!("{}: {s}", self.kind()) }
     }
 }
 
@@ -244,12 +542,33 @@ const TAG_MULTIPLEX: u32 = 92;
 const TAG_AUDIO: u32 = 95;
 const TAG_VIDEO: u32 = 96;
 const TAG_COMPONENT_TAG: u32 = 98;
+const TAG_TOKEN_GROUP: u32 = 33;
+const TAG_MOVEMENT_TABLE: u32 = 70;
+const TAG_TOKEN_GROUP_ITEMS: u32 = 71;
+const TAG_CONTENT_REFERENCE: u32 = 69;
+const TAG_CALL_ACTION_SLOT: u32 = 121;
+const TAG_MOVE: u32 = 169;
+const TAG_SCALE_VIDEO: u32 = 180;
+const TAG_SET_BOX_SIZE: u32 = 186;
+const TAG_SET_DATA: u32 = 193;
+const TAG_SET_FILL_COLOUR: u32 = 195;
+const TAG_SET_POSITION: u32 = 207;
+const TAG_NEW_ABSOLUTE_COLOUR: u32 = 231;
+const TAG_NEW_CONTENT_SIZE: u32 = 234;
+const TAG_SET_TEXT_COLOUR: u32 = 240;
+const TAG_SET_VIDEO_DECODE_OFFSET: u32 = 242;
 const TAG_SET_TIMER: u32 = 210;
 const TAG_TRANSITION_TO: u32 = 222;
 
 const EVENT_IS_RUNNING: i64 = 4;
 const EVENT_USER_INPUT: i64 = 6;
 const EVENT_TIMER_FIRED: i64 = 8;
+const EVENT_TOKEN_MOVED_FROM: i64 = 11;
+const EVENT_TOKEN_MOVED_TO: i64 = 12;
+
+pub const KEY_UP: i64 = 1;
+pub const KEY_DOWN: i64 = 2;
+pub const KEY_SELECT: i64 = 15;
 
 pub const KEY_RED: i64 = 100;
 pub const KEY_GREEN: i64 = 101;
@@ -267,31 +586,40 @@ fn set_timer(id: i64, ms: i64) -> Ber {
 }
 
 fn link(id: i64, event: i64, data: Option<i64>, effect: Vec<Ber>) -> Ber {
-    let mut cond = vec![Ber::Int(0), Ber::Enum(event)];
+    link_from(id, 0, event, data, effect)
+}
+
+/// A link that fires on an event from object `source` (0 = the scene itself).
+fn link_from(id: i64, source: i64, event: i64, data: Option<i64>, effect: Vec<Ber>) -> Ber {
+    let mut cond = vec![Ber::Int(source), Ber::Enum(event)];
     if let Some(d) = data {
         cond.push(Ber::Int(d));
     }
     Ber::Ctx(TAG_LINK, vec![Ber::Int(id), Ber::Ctx(TAG_LINK_CONDITION, cond), Ber::Ctx(TAG_LINK_EFFECT, effect)])
 }
 
-fn rectangle(id: i64, x: i64, y: i64, w: i64, h: i64, fill: [u8; 4]) -> Ber {
+/// A filled box; `line` is an optional (colour, width) outline.
+fn rectangle(id: i64, x: i64, y: i64, w: i64, h: i64, fill: [u8; 4], line: Option<([u8; 4], i64)>) -> Ber {
+    let (lc, lw) = line.unwrap_or((fill, 0));
     Ber::Ctx(
         TAG_RECTANGLE,
         vec![
             Ber::Int(id),
             Ber::Ctx(TAG_ORIG_BOX_SIZE, vec![Ber::Int(w), Ber::Int(h)]),
             Ber::Ctx(TAG_ORIG_POSITION, vec![Ber::Int(x), Ber::Int(y)]),
-            ctx_int(TAG_ORIG_LINE_WIDTH, 0),
-            colour(TAG_ORIG_LINE_COLOUR, fill),
+            ctx_int(TAG_ORIG_LINE_WIDTH, lw),
+            colour(TAG_ORIG_LINE_COLOUR, lc),
             colour(TAG_ORIG_FILL_COLOUR, fill),
         ],
     )
 }
 
 struct TextStyle {
-    font: &'static str,
+    font: String,
     colour: [u8; 4],
-    centre: bool,
+    /// justification: 1 start, 2 end, 3 centre
+    h: u8,
+    v: u8,
 }
 
 fn text(id: i64, x: i64, y: i64, w: i64, h: i64, content: &str, st: &TextStyle) -> Ber {
@@ -305,9 +633,11 @@ fn text(id: i64, x: i64, y: i64, w: i64, h: i64, content: &str, st: &TextStyle) 
         ctx_octets(TAG_FONT_ATTRIBUTES, st.font.as_bytes()),
         colour(TAG_TEXT_COLOUR, st.colour),
     ];
-    if st.centre {
-        v.push(Ber::CtxPrim(TAG_H_JUSTIFICATION, vec![3]));
-        v.push(Ber::CtxPrim(TAG_V_JUSTIFICATION, vec![3]));
+    if st.h != 1 {
+        v.push(Ber::CtxPrim(TAG_H_JUSTIFICATION, vec![st.h]));
+    }
+    if st.v != 1 {
+        v.push(Ber::CtxPrim(TAG_V_JUSTIFICATION, vec![st.v]));
     }
     v.push(ctx_bool(TAG_TEXT_WRAPPING, true));
     Ber::Ctx(TAG_TEXT, v)
@@ -353,13 +683,14 @@ fn current_service(id: i64, video: bool) -> Ber {
     )
 }
 
-fn scene(group: &str, on_start: Vec<Ber>, items: Vec<Ber>) -> Ber {
+/// `register`: 3 = colour keys, Text and Cancel; 4 = also arrows, numbers and OK.
+fn scene(group: &str, on_start: Vec<Ber>, items: Vec<Ber>, register: i64) -> Ber {
     let mut v = vec![ext_ref(group, 0)];
     if !on_start.is_empty() {
         v.push(Ber::Ctx(TAG_ON_START_UP, on_start));
     }
     v.push(Ber::Ctx(TAG_ITEMS, items));
-    v.push(ctx_int(TAG_INPUT_EVENT_REG, 3));
+    v.push(ctx_int(TAG_INPUT_EVENT_REG, register));
     v.push(Ber::Ctx(TAG_SCENE_CS, vec![Ber::Int(720), Ber::Int(576)]));
     v.push(Ber::Ctx(TAG_ASPECT_RATIO, vec![Ber::Int(16), Ber::Int(9)]));
     Ber::Ctx(TAG_SCENE, v)
@@ -385,116 +716,178 @@ fn png_size(d: &[u8]) -> Option<(u32, u32)> {
     Some((u32::from_be_bytes(d[16..20].try_into().ok()?), u32::from_be_bytes(d[20..24].try_into().ok()?)))
 }
 
-// ---------------------------------------------------------------- page layout
-// Shared by the builder and the GUI preview, so the preview matches what is sent.
+// ---------------------------------------------------------------- pictures
 
-/// Top of the area below the title.
-pub fn content_top(p: &MhegPage) -> i64 {
-    if p.title.trim().is_empty() { 46 } else { 102 }
+pub fn is_url(s: &str) -> bool {
+    let s = s.trim().to_ascii_lowercase();
+    s.starts_with("http://") || s.starts_with("https://")
 }
 
-/// True when the page shows only a picture (it then fills the screen).
-pub fn picture_alone(p: &MhegPage) -> bool {
-    p.title.trim().is_empty() && p.text.trim().is_empty()
-}
-
-/// The box the picture is scaled into, and whether it may be enlarged to fill it.
-pub fn picture_box(p: &MhegPage) -> ((u32, u32), bool) {
-    if p.image_w.is_some() || p.image_h.is_some() {
-        let w = p.image_w.unwrap_or(720).clamp(8, 720);
-        let h = p.image_h.unwrap_or(576).clamp(8, 576);
-        return ((w, h), true);
+/// Resolves a picture source: URLs as they are, relative paths against the config's folder.
+pub fn picture_input(source: &str, base: Option<&Path>) -> String {
+    let s = source.trim();
+    if is_url(s) {
+        return s.to_string();
     }
-    let top = content_top(p) as u32;
-    let b = if picture_alone(p) {
-        (720, 576)
-    } else if p.text.trim().is_empty() {
-        (600, (576 - 40 - top - 60).max(64))
-    } else {
-        (600, 300)
-    };
-    (b, false)
-}
-
-/// Size of a `src` picture scaled to fit `bx`, keeping its shape.
-pub fn fit(src: (u32, u32), bx: (u32, u32), enlarge: bool) -> (u32, u32) {
-    let (sw, sh) = (src.0.max(1) as f64, src.1.max(1) as f64);
-    let mut k = (bx.0 as f64 / sw).min(bx.1 as f64 / sh);
-    if !enlarge {
-        k = k.min(1.0);
-    }
-    (((sw * k).round() as u32).clamp(1, bx.0.max(1)), ((sh * k).round() as u32).clamp(1, bx.1.max(1)))
-}
-
-/// Top-left of a w x h picture on the page.
-pub fn picture_pos(p: &MhegPage, w: u32, h: u32) -> (i64, i64) {
-    let x = p.image_x.map(|v| v as i64).unwrap_or((720 - w as i64) / 2 / 2 * 2);
-    let y = p.image_y.map(|v| v as i64).unwrap_or(if picture_alone(p) { (576 - h as i64) / 2 / 2 * 2 } else { content_top(p) });
-    (x, y)
-}
-
-/// Where the body text starts: under the picture when the layout is automatic.
-pub fn text_top(p: &MhegPage, picture: Option<(i64, u32)>) -> i64 {
-    match picture {
-        Some((y, h)) if p.image_y.is_none() => y + h as i64 + 12,
-        _ => content_top(p),
+    match base {
+        Some(b) if Path::new(s).is_relative() => b.join(s).to_string_lossy().to_string(),
+        _ => s.to_string(),
     }
 }
 
-/// Loads an image as a PNG that fits `bx` (enlarged to fill it if `enlarge`), converting
-/// with ffmpeg if needed.
-fn load_png(path: &Path, bx: (u32, u32), enlarge: bool, ffmpeg: &str) -> Result<(Vec<u8>, u32, u32)> {
-    let d = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    if let Some((w, h)) = png_size(&d) {
-        if fit((w, h), bx, enlarge) == (w, h) {
-            return Ok((d, w, h));
-        }
-    }
-    let (max_w, max_h) = bx;
-    let out = std::env::temp_dir().join(format!("dvbt-tx-mheg-{}.png", std::process::id()));
-    let st = super::no_window(&mut std::process::Command::new(ffmpeg))
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(path)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            &if enlarge {
-                format!("scale={max_w}:{max_h}:force_original_aspect_ratio=decrease,format=rgb24")
-            } else {
-                format!("scale='min({max_w},iw)':'min({max_h},ih)':force_original_aspect_ratio=decrease,format=rgb24")
-            },
-        ])
-        .arg(&out)
-        // The Windows GUI build has no console, so stdio cannot be inherited
-        // (that fails with "The request is not supported", os error 50).
+fn run_ffmpeg_png(ffmpeg: &str, args: &[String]) -> Result<Vec<u8>> {
+    let o = super::no_window(&mut std::process::Command::new(ffmpeg))
+        .args(args)
+        // the Windows GUI build has no console, so stdio cannot be inherited
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
-        .with_context(|| "running ffmpeg to convert an MHEG picture")?;
-    if !st.status.success() {
-        let err = String::from_utf8_lossy(&st.stderr);
-        bail!("ffmpeg could not convert {}: {}", path.display(), err.trim());
+        .context("running ffmpeg for an MHEG picture")?;
+    if !o.status.success() || png_size(&o.stdout).is_none() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        bail!("{}", err.trim().lines().last().unwrap_or("ffmpeg failed"));
     }
-    let d = std::fs::read(&out)?;
-    let _ = std::fs::remove_file(&out);
-    let (w, h) = png_size(&d).context("converted picture is not a PNG")?;
-    Ok((d, w, h))
+    Ok(o.stdout)
 }
 
-/// Builds the carousel files ("name" -> content) for an app. Image paths are resolved
-/// against `base`.
-pub fn build(app: &MhegApp, base: Option<&Path>, ffmpeg: &str, video: bool) -> Result<Vec<(String, Vec<u8>)>> {
+/// Fetches a picture (file or URL) as a w x h PNG: scaled to fit, keeping its shape, with
+/// transparent space around it.
+pub fn fetch_picture(source: &str, base: Option<&Path>, w: u32, h: u32, ffmpeg: &str) -> Result<Vec<u8>> {
+    let input = picture_input(source, base);
+    let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
+    if is_url(&input) {
+        args.extend(["-rw_timeout".into(), "10000000".into()]);
+    }
+    args.extend(["-i".into(), input]);
+    args.extend([
+        "-frames:v".into(),
+        "1".into(),
+        "-vf".into(),
+        format!("scale={w}:{h}:force_original_aspect_ratio=decrease,format=rgba,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black@0"),
+        "-f".into(),
+        "image2pipe".into(),
+        "-c:v".into(),
+        "png".into(),
+        "-".into(),
+    ]);
+    run_ffmpeg_png(ffmpeg, &args)
+}
+
+/// A fully transparent w x h PNG (stands in for a picture that could not be fetched).
+pub fn blank_picture(w: u32, h: u32, ffmpeg: &str) -> Result<Vec<u8>> {
+    let args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([format!("color=c=black@0:s={w}x{h},format=rgba"), "-frames:v".into(), "1".into(), "-f".into(), "image2pipe".into(), "-c:v".into(), "png".into(), "-".into()])
+        .collect();
+    run_ffmpeg_png(ffmpeg, &args)
+}
+
+/// A picture that is fetched again while the app runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LivePicture {
+    /// carousel file name
+    pub file: String,
+    pub source: String,
+    pub w: u32,
+    pub h: u32,
+    pub refresh: u32,
+}
+
+/// The built app: carousel files, and the pictures to keep fetching.
+pub struct Built {
+    pub files: Vec<super::carousel::File>,
+    pub live: Vec<LivePicture>,
+    /// problems that did not stop the build (e.g. a picture that could not be fetched)
+    pub warnings: Vec<String>,
+}
+
+// ---------------------------------------------------------------- scenes
+
+/// The channel's video object, which lives in the Application (see `current_service`).
+fn video_ref() -> Ber {
+    ext_ref("~/a", 4)
+}
+
+fn action3(tag: u32, target: Ber, a: i64, b: i64) -> Ber {
+    Ber::Ctx(tag, vec![target, Ber::Int(a), Ber::Int(b)])
+}
+
+/// Actions that show the channel's video as a quarter-screen window at (x, y), masked to
+/// 344x284 to hide the overscan edges (ES 202 184 11.12.10.2, example 1).
+fn video_window(x: i64, y: i64) -> Vec<Ber> {
+    vec![
+        action3(TAG_SET_BOX_SIZE, video_ref(), 0, 0),
+        action3(TAG_SCALE_VIDEO, video_ref(), 360, 288),
+        action3(TAG_SET_VIDEO_DECODE_OFFSET, video_ref(), -8, -2),
+        action3(TAG_SET_POSITION, video_ref(), x, y),
+        action3(TAG_SET_BOX_SIZE, video_ref(), VIDEO_W as i64, VIDEO_H as i64),
+    ]
+}
+
+/// Actions that put the channel's video back to full screen.
+fn video_full() -> Vec<Ber> {
+    vec![
+        action3(TAG_SCALE_VIDEO, video_ref(), 720, 576),
+        action3(TAG_SET_VIDEO_DECODE_OFFSET, video_ref(), 0, 0),
+        action3(TAG_SET_POSITION, video_ref(), 0, 0),
+        action3(TAG_SET_BOX_SIZE, video_ref(), 720, 576),
+    ]
+}
+
+fn set_fill_colour(target: i64, c: [u8; 4]) -> Ber {
+    Ber::Ctx(TAG_SET_FILL_COLOUR, vec![Ber::Int(target), Ber::Ctx(TAG_NEW_ABSOLUTE_COLOUR, vec![Ber::Octets(c.to_vec())])])
+}
+
+fn set_text_colour(target: i64, c: [u8; 4]) -> Ber {
+    Ber::Ctx(TAG_SET_TEXT_COLOUR, vec![Ber::Int(target), Ber::Ctx(TAG_NEW_ABSOLUTE_COLOUR, vec![Ber::Octets(c.to_vec())])])
+}
+
+/// Re-reads a bitmap's file from the carousel (the TV checks the module version first).
+fn reload_bitmap(target: i64, path: &str) -> Ber {
+    Ber::Ctx(
+        TAG_SET_DATA,
+        vec![Ber::Int(target), Ber::Seq(vec![Ber::CtxPrim(TAG_CONTENT_REFERENCE, path.as_bytes().to_vec()), Ber::Ctx(TAG_NEW_CONTENT_SIZE, vec![Ber::Null])])],
+    )
+}
+
+fn font_attributes(size: u32) -> String {
+    let size = FONT_SIZES.iter().copied().min_by_key(|s| s.abs_diff(size)).unwrap_or(24);
+    format!("plain.{size}.{}.0", (size * 7 + 3) / 6)
+}
+
+fn justification(s: &str, vertical: bool) -> u8 {
+    match (s, vertical) {
+        ("centre" | "center", false) | ("middle" | "centre" | "center", true) => 3,
+        ("right", false) | ("bottom", true) => 2,
+        _ => 1,
+    }
+}
+
+/// Builds the carousel files for an app. Picture paths are resolved against `base`.
+/// `video`: the channel has video (TV), so the app keeps it playing and pages can show it.
+pub fn build(app: &MhegApp, base: Option<&Path>, ffmpeg: &str, video: bool) -> Result<Built> {
+    let mut app = app.clone();
+    app.upgrade();
     if app.pages.is_empty() {
         bail!("the MHEG app has no pages");
     }
     let n = app.pages.len();
     let red_button = app.start != "immediate";
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let uses_video = video && app.pages.iter().any(|p| p.video().is_some());
+    let mut files: Vec<super::carousel::File> = Vec::new();
+    let mut live = Vec::new();
+    let mut warnings = Vec::new();
+    let file = |name: &str, data: Vec<u8>| super::carousel::File { name: name.into(), data, own_module: false };
     let page_ref = |i: usize| format!("~/p{}", i + 1);
+    let page_name = |i: usize| {
+        let t = app.pages[i].name.trim();
+        if t.is_empty() { format!("Page {}", i + 1) } else { t.chars().take(20).collect() }
+    };
 
-    // application object: defaults, and a link that opens the first scene once it runs
+    // application object: defaults, the channel's own video/audio, and a link that opens
+    // the first scene once it runs
     let first = if red_button { "~/prompt".to_string() } else { page_ref(0) };
     let app_obj = Ber::Ctx(
         TAG_APPLICATION,
@@ -518,87 +911,180 @@ pub fn build(app: &MhegApp, base: Option<&Path>, ffmpeg: &str, video: bool) -> R
             ),
         ],
     );
-    files.push(("a".into(), app_obj.bytes()));
+    files.push(file("a", app_obj.bytes()));
+    let restore: Vec<Ber> = if uses_video { video_full() } else { Vec::new() };
 
     if red_button {
-        // prompt: red box bottom right, hides after prompt_seconds (to "idle"); red opens page 1
-        let pw = 170;
+        // small red box with the prompt in the bottom right; it hides after a while,
+        // red still opens page 1
         let items = vec![
-            rectangle(1, 720 - 60 - pw, 576 - 50 - 44, pw, 44, [0xc0, 0, 0, 0]),
-            text(2, 720 - 60 - pw, 576 - 50 - 44, pw, 44, &app.prompt, &TextStyle { font: "plain.24.28.0", colour: [0xff, 0xff, 0xff, 0], centre: true }),
+            rectangle(1, 470, 470, 200, 52, [0xc0, 0, 0, 0], None),
+            text(2, 470, 470, 200, 52, &app.prompt, &TextStyle { font: "plain.24.28.0".into(), colour: [0xff, 0xff, 0xff, 0], h: 3, v: 3 }),
             link(3, EVENT_USER_INPUT, Some(KEY_RED), vec![transition_to(&page_ref(0))]),
             link(4, EVENT_TIMER_FIRED, Some(1), vec![transition_to("~/idle")]),
         ];
         let secs = app.prompt_seconds.max(1) as i64;
-        files.push(("prompt".into(), scene("~/prompt", vec![set_timer(1, secs * 1000)], items).bytes()));
-        let idle = scene("~/idle", vec![], vec![link(1, EVENT_USER_INPUT, Some(KEY_RED), vec![transition_to(&page_ref(0))])]);
-        files.push(("idle".into(), idle.bytes()));
+        let mut on_start = restore.clone();
+        on_start.push(set_timer(1, secs * 1000));
+        files.push(file("prompt", scene("~/prompt", on_start, items, 3).bytes()));
+        let idle = scene("~/idle", restore.clone(), vec![link(1, EVENT_USER_INPUT, Some(KEY_RED), vec![transition_to(&page_ref(0))])], 3);
+        files.push(file("idle", idle.bytes()));
     }
 
     for (i, p) in app.pages.iter().enumerate() {
         let mut items = Vec::new();
-        let mut id = 1;
+        let mut on_start = Vec::new();
+        let mut id = 0;
         let mut next_id = || {
             id += 1;
-            id - 1
+            id
         };
+        let win = if video { p.video() } else { None };
+        // background, with a hole where the video window is
         let bg = parse_colour(&p.background)?;
         if bg[3] != 0xff {
-            items.push(rectangle(next_id(), 0, 0, 720, 576, bg));
+            match win {
+                None => items.push(rectangle(next_id(), 0, 0, 720, 576, bg, None)),
+                Some(v) => {
+                    let (x, y, w, h) = ((v.x as i64).clamp(0, 720), (v.y as i64).clamp(0, 576), VIDEO_W as i64, VIDEO_H as i64);
+                    let (r, b) = ((x + w).min(720), (y + h).min(576));
+                    for (rx, ry, rw, rh) in [(0, 0, 720, y), (0, b, 720, 576 - b), (0, y, x, b - y), (r, y, 720 - r, b - y)] {
+                        if rw > 0 && rh > 0 {
+                            items.push(rectangle(next_id(), rx, ry, rw, rh, bg, None));
+                        }
+                    }
+                }
+            }
         }
-        let tc = parse_colour(&p.title_colour)?;
-        let bc = parse_colour(&p.text_colour)?;
-        let (left, width) = (60i64, 600i64);
-        if !p.title.trim().is_empty() {
-            items.push(text(next_id(), left, 46, width, 46, &p.title, &TextStyle { font: "plain.36.42.0", colour: tc, centre: false }));
+        match win {
+            Some(v) => on_start.extend(video_window(v.x as i64 & !1, v.y as i64 & !1)),
+            None => on_start.extend(restore.iter().cloned()),
         }
-        let mut pic = None;
-        if let Some(img) = p.image.as_deref().filter(|s| !s.trim().is_empty()) {
-            let path = match base {
-                Some(b) if Path::new(img).is_relative() => b.join(img),
-                _ => Path::new(img).to_path_buf(),
-            };
-            // unless placed by hand, a picture alone on a page fills the screen (radio
-            // slideshows); otherwise it sits between the title and the text
-            let (bx, enlarge) = picture_box(p);
-            let (png, w, h) = load_png(&path, bx, enlarge, ffmpeg)?;
-            let name = format!("i{}.png", i + 1);
-            let (x, iy) = picture_pos(p, w, h);
-            items.push(bitmap(next_id(), x, iy, w as i64, h as i64, &format!("~/{name}")));
-            files.push((name, png));
-            pic = Some((iy, h));
+
+        let mut menu_done = false;
+        let mut links = Vec::new();
+        let mut timer = 10;
+        for (k, layer) in p.layers.iter().enumerate() {
+            match layer {
+                Layer::Box(l) => {
+                    let fill = parse_colour(&l.fill)?;
+                    let line = parse_colour(&l.line)?;
+                    let lw = if line[3] == 0xff { None } else { Some((line, l.line_width.max(1) as i64)) };
+                    items.push(rectangle(next_id(), l.x as i64, l.y as i64, l.w as i64, l.h as i64, fill, lw));
+                }
+                Layer::Text(l) => {
+                    if l.text.is_empty() {
+                        continue;
+                    }
+                    let st = TextStyle { font: font_attributes(l.size), colour: parse_colour(&l.colour)?, h: justification(&l.align, false), v: justification(&l.valign, true) };
+                    items.push(text(next_id(), l.x as i64, l.y as i64, l.w as i64, l.h as i64, &l.text, &st));
+                }
+                Layer::Image(l) => {
+                    if l.source.trim().is_empty() || l.w < 1 || l.h < 1 {
+                        continue;
+                    }
+                    let name = format!("p{}i{}.png", i + 1, k + 1);
+                    let (w, h) = (l.w as u32, l.h as u32);
+                    let png = match fetch_picture(&l.source, base, w, h, ffmpeg) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            warnings.push(format!("page {} picture {}: {e:#}", i + 1, l.source));
+                            blank_picture(w, h, ffmpeg)?
+                        }
+                    };
+                    let bid = next_id();
+                    items.push(bitmap(bid, l.x as i64, l.y as i64, w as i64, h as i64, &format!("~/{name}")));
+                    let dynamic = l.refresh > 0;
+                    files.push(super::carousel::File { name: name.clone(), data: png, own_module: dynamic });
+                    if dynamic {
+                        let ms = l.refresh.max(10) as i64 * 1000;
+                        on_start.push(set_timer(timer, ms));
+                        links.push((EVENT_TIMER_FIRED, Some(timer), vec![reload_bitmap(bid, &format!("~/{name}")), set_timer(timer, ms)]));
+                        timer += 1;
+                        live.push(LivePicture { file: name, source: picture_input(&l.source, base), w, h, refresh: l.refresh });
+                    }
+                }
+                Layer::Menu(l) => {
+                    if l.items.is_empty() {
+                        continue;
+                    }
+                    let (c, tc, hc, htc) = (parse_colour(&l.colour)?, parse_colour(&l.text_colour)?, parse_colour(&l.highlight)?, parse_colour(&l.highlight_text)?);
+                    let font = font_attributes(l.size);
+                    let mut ids = Vec::new();
+                    for (j, it) in l.items.iter().enumerate() {
+                        let (x, y, w, h) = l.item_rect(j);
+                        let on = j == 0 && !menu_done;
+                        let r = next_id();
+                        items.push(rectangle(r, x as i64, y as i64, w as i64, h as i64, if on { hc } else { c }, None));
+                        let t = next_id();
+                        let label = if it.label.trim().is_empty() { it.page.filter(|&t| t >= 1 && t <= n).map(page_name).unwrap_or_default() } else { it.label.clone() };
+                        let st = TextStyle { font: font.clone(), colour: if on { htc } else { tc }, h: 1, v: 3 };
+                        items.push(text(t, x as i64 + 12, y as i64, (w - 24).max(8) as i64, h as i64, &label, &st));
+                        ids.push((r, t, it.page.filter(|&t| t >= 1 && t <= n)));
+                    }
+                    if menu_done {
+                        continue; // only the first menu on a page gets the arrow keys
+                    }
+                    menu_done = true;
+                    // a TokenGroup moves the highlight: Up/Down move the token, OK runs the
+                    // item's action slot, and the moved-from/to events recolour the items
+                    let m = ids.len() as i64;
+                    let up: Vec<Ber> = (1..=m).map(|j| Ber::Int(if j == 1 { m } else { j - 1 })).collect();
+                    let down: Vec<Ber> = (1..=m).map(|j| Ber::Int(if j == m { 1 } else { j + 1 })).collect();
+                    let tg = next_id();
+                    let tg_items: Vec<Ber> = ids
+                        .iter()
+                        .map(|(r, _, target)| {
+                            let slot = match target {
+                                Some(t) => Ber::Seq(vec![transition_to(&page_ref(t - 1))]),
+                                None => Ber::Null,
+                            };
+                            Ber::Seq(vec![Ber::Int(*r), Ber::Seq(vec![slot])])
+                        })
+                        .collect();
+                    items.push(Ber::Ctx(TAG_TOKEN_GROUP, vec![Ber::Int(tg), Ber::Ctx(TAG_MOVEMENT_TABLE, vec![Ber::Seq(up), Ber::Seq(down)]), Ber::Ctx(TAG_TOKEN_GROUP_ITEMS, tg_items)]));
+                    links.push((EVENT_USER_INPUT, Some(KEY_UP), vec![Ber::Ctx(TAG_MOVE, vec![Ber::Int(tg), Ber::Int(1)])]));
+                    links.push((EVENT_USER_INPUT, Some(KEY_DOWN), vec![Ber::Ctx(TAG_MOVE, vec![Ber::Int(tg), Ber::Int(2)])]));
+                    links.push((EVENT_USER_INPUT, Some(KEY_SELECT), vec![Ber::Ctx(TAG_CALL_ACTION_SLOT, vec![Ber::Int(tg), Ber::Int(1)])]));
+                    for (j, (r, t, _)) in ids.iter().enumerate() {
+                        let j = j as i64 + 1;
+                        items.push(link_from(next_id(), tg, EVENT_TOKEN_MOVED_FROM, Some(j), vec![set_fill_colour(*r, c), set_text_colour(*t, tc)]));
+                        items.push(link_from(next_id(), tg, EVENT_TOKEN_MOVED_TO, Some(j), vec![set_fill_colour(*r, hc), set_text_colour(*t, htc)]));
+                    }
+                }
+                Layer::Video(_) => {}
+            }
         }
-        let y = text_top(p, pic);
-        if !p.text.trim().is_empty() {
-            let h = (576 - 90 - y).max(28);
-            items.push(text(next_id(), left, y, width, h, &p.text, &TextStyle { font: "plain.24.28.0", colour: bc, centre: false }));
-        }
+
         // colour key footer + links
         let keys = [(p.red, KEY_RED, [0xe0u8, 0x20, 0x20, 0]), (p.green, KEY_GREEN, [0x20, 0xd0, 0x20, 0]), (p.yellow, KEY_YELLOW, [0xf0, 0xe0, 0x20, 0]), (p.blue, KEY_BLUE, [0x40, 0x90, 0xff, 0])];
-        let mut fx = left;
+        let mut fx = 60i64;
         for (target, key, col) in keys {
             let Some(t) = target.filter(|t| *t >= 1 && *t <= n) else { continue };
-            let label = {
-                let tt = &app.pages[t - 1].title;
-                if tt.trim().is_empty() { format!("Page {t}") } else { tt.chars().take(14).collect() }
-            };
-            items.push(text(next_id(), fx, 576 - 76, 150, 30, &label, &TextStyle { font: "plain.24.28.0", colour: col, centre: false }));
-            fx += 150;
-            items.push(link(next_id(), EVENT_USER_INPUT, Some(key), vec![transition_to(&page_ref(t - 1))]));
+            if p.footer {
+                items.push(rectangle(next_id(), fx, 527, 18, 18, col, None));
+                let st = TextStyle { font: "plain.24.28.0".into(), colour: [0xff, 0xff, 0xff, 0], h: 1, v: 1 };
+                items.push(text(next_id(), fx + 26, 520, 128, 32, &page_name(t - 1), &st));
+                fx += 160;
+            }
+            links.push((EVENT_USER_INPUT, Some(key), vec![transition_to(&page_ref(t - 1))]));
         }
         if red_button {
-            // Back / Cancel leaves the pages and returns to the video
-            items.push(link(next_id(), EVENT_USER_INPUT, Some(KEY_CANCEL), vec![transition_to("~/idle")]));
+            // Back / Cancel / Text leaves the pages and returns to the video
+            links.push((EVENT_USER_INPUT, Some(KEY_CANCEL), vec![transition_to("~/idle")]));
+            links.push((EVENT_USER_INPUT, Some(KEY_TEXT), vec![transition_to("~/idle")]));
         }
-        let mut on_start = Vec::new();
         if p.seconds > 0 {
             on_start.push(set_timer(1, p.seconds as i64 * 1000));
-            let to = page_ref((i + 1) % n);
-            items.push(link(next_id(), EVENT_TIMER_FIRED, Some(1), vec![transition_to(&to)]));
+            links.push((EVENT_TIMER_FIRED, Some(1), vec![transition_to(&page_ref((i + 1) % n))]));
         }
-        files.push((format!("p{}", i + 1), scene(&page_ref(i), on_start, items).bytes()));
+        for (ev, data, effect) in links {
+            items.push(link(next_id(), ev, data, effect));
+        }
+        let register = if menu_done { 4 } else { 3 };
+        files.push(file(&format!("p{}", i + 1), scene(&page_ref(i), on_start, items, register).bytes()));
     }
-    Ok(files)
+    Ok(Built { files, live, warnings })
 }
 
 #[cfg(test)]
@@ -621,10 +1107,65 @@ mod tests {
     #[test]
     fn builds_app() {
         let app = MhegApp::default();
-        let files = build(&app, None, "ffmpeg", true).unwrap();
-        let names: Vec<_> = files.iter().map(|f| f.0.as_str()).collect();
+        let b = build(&app, None, "ffmpeg", true).unwrap();
+        let names: Vec<_> = b.files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["a", "prompt", "idle", "p1"]);
-        assert_eq!(files[0].1[0], 0xa0); // [0] application
-        assert_eq!(files[3].1[0], 0xa1); // [1] scene
+        assert_eq!(b.files[0].data[0], 0xa0); // [0] application
+        assert_eq!(b.files[3].data[0], 0xa1); // [1] scene
+    }
+    #[test]
+    fn upgrades_old_pages() {
+        let old = r##"
+            [[page]]
+            title = "Hello"
+            text = "Body"
+            title_colour = "#00ff00"
+        "##;
+        let mut a: MhegApp = toml::from_str(old).unwrap();
+        a.upgrade();
+        let p = &a.pages[0];
+        assert_eq!(p.name, "Hello");
+        assert_eq!(p.layers.len(), 2);
+        assert!(matches!(&p.layers[0], Layer::Text(t) if t.text == "Hello" && t.colour == "#00ff00" && t.size == 36));
+        // and it saves in the new format only
+        let s = toml::to_string(&a).unwrap();
+        assert!(!s.contains("title") && s.contains("[[page.layer]]") && s.contains("type = \"text\""), "{s}");
+    }
+    #[test]
+    fn export_import_roundtrip() {
+        let mut app = MhegApp::default();
+        app.pages.push(MhegPage::empty("Two"));
+        app.pages[1].layers.push(Layer::Image(ImageLayer { x: 1, y: 2, w: 3, h: 4, source: "https://x/y.png".into(), refresh: 15 }));
+        app.pages[1].layers.push(Layer::Video(VideoLayer { x: 40, y: 80 }));
+        let f = std::env::temp_dir().join(format!("mheg-rt-{}.toml", std::process::id()));
+        app.export(&f).unwrap();
+        let back = MhegApp::import(&f).unwrap();
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(back, app);
+    }
+    #[test]
+    fn menu_and_video() {
+        let mut p = MhegPage::empty("Menu");
+        p.layers.push(Layer::Video(VideoLayer { x: 40, y: 80 }));
+        p.layers.push(Layer::Menu(MenuLayer {
+            x: 400,
+            y: 80,
+            w: 280,
+            item_height: 40,
+            gap: 4,
+            size: 24,
+            colour: "#303030".into(),
+            text_colour: "#ffffff".into(),
+            highlight: "#c00000".into(),
+            highlight_text: "#ffffff".into(),
+            items: vec![MenuItem { label: "One".into(), page: Some(1) }, MenuItem { label: "Two".into(), page: None }],
+        }));
+        let app = MhegApp { start: "immediate".into(), pages: vec![p], ..MhegApp::default() };
+        let b = build(&app, None, "ffmpeg", true).unwrap();
+        let p1 = &b.files.iter().find(|f| f.name == "p1").unwrap().data;
+        let has = |pat: &[u8]| p1.windows(pat.len()).any(|w| w == pat);
+        assert!(has(&[0xbf, 0x21])); // [33] token group
+        assert!(has(&[0xbf, 0x81, 0x34])); // [180] scale video
+        assert!(has(&[0x9f, 0x33, 0x01, 0x04])); // input register 4 (arrows, OK)
     }
 }

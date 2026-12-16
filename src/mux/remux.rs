@@ -88,17 +88,22 @@ struct InputState {
     last_pcr: Option<(f64, u64)>,
 }
 
+/// Where a new build of a carousel is left for the remux, which switches to it at the end of
+/// the cycle it is sending (so sections are never cut).
+pub type CarouselSlot = Arc<Mutex<Option<super::carousel::Carousel>>>;
+
 struct OcState {
     pid: u16,
     carousel_id: u32,
-    car: super::carousel::Carousel,
+    car: Option<super::carousel::Carousel>,
+    slot: CarouselSlot,
+    /// bits per second
+    rate: f64,
     pos: usize,
     cc: u8,
     next: f64,
 }
 
-/// Object carousel bitrate per channel with an MHEG app (TS level).
-pub const OC_KBPS: f64 = 250.0;
 
 /// How the remux treats one channel's stream.
 #[derive(Clone, Debug, Default)]
@@ -165,10 +170,13 @@ impl Remux {
     }
 
     /// Starts, replaces or removes a channel's MHEG object carousel.
-    pub fn set_carousel(&mut self, sid: u16, oc: Option<(u16, u32, super::carousel::Carousel)>) {
+    /// The carousel itself arrives through `slot` (and later builds replace it the same way).
+    pub fn set_carousel(&mut self, sid: u16, oc: Option<(u16, u32, CarouselSlot, f64)>) {
         if let Some(inp) = self.inputs.iter_mut().find(|i| i.sid == sid) {
             let cc = inp.oc.as_ref().map(|o| o.cc).unwrap_or(0);
-            inp.oc = oc.map(|(pid, carousel_id, car)| OcState { pid, carousel_id, car, pos: 0, cc, next: 0.0 });
+            // keep sending the old build until the new one is ready
+            let old = inp.oc.take().and_then(|o| o.car);
+            inp.oc = oc.map(|(pid, carousel_id, slot, rate)| OcState { pid, carousel_id, car: old, slot, rate, pos: 0, cc, next: 0.0 });
         }
     }
 
@@ -281,13 +289,20 @@ impl Remux {
                 continue;
             }
             let Some(oc) = inp.oc.as_mut() else { continue };
-            if oc.next > t || oc.car.packets.is_empty() {
+            if oc.next > t {
                 continue;
             }
+            if oc.pos == 0 || oc.car.is_none() {
+                if let Some(c) = oc.slot.lock().unwrap().take() {
+                    oc.car = Some(c);
+                    oc.pos = 0;
+                }
+            }
+            let Some(car) = oc.car.as_ref().filter(|c| !c.packets.is_empty()) else { continue };
             let from = if oc.next == 0.0 || t - oc.next > 1.0 { t } else { oc.next };
-            oc.next = from + 1504.0 / (OC_KBPS * 1000.0);
-            let mut pk = oc.car.packets[oc.pos % oc.car.packets.len()];
-            oc.pos = (oc.pos + 1) % oc.car.packets.len();
+            oc.next = from + 1504.0 / oc.rate;
+            let mut pk = car.packets[oc.pos % car.packets.len()];
+            oc.pos = (oc.pos + 1) % car.packets.len();
             pk[3] = (pk[3] & 0xf0) | oc.cc;
             oc.cc = (oc.cc + 1) & 0x0f;
             self.pending.push_back(pk);

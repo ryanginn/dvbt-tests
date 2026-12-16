@@ -229,7 +229,12 @@ fn d_akbps() -> u32 { 192 }
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let c: Config = toml::from_str(&s).context("parsing config")?;
+        let mut c: Config = toml::from_str(&s).context("parsing config")?;
+        for s in c.services.iter_mut() {
+            if let Some(m) = s.mheg.as_mut() {
+                m.upgrade();
+            }
+        }
         if c.services.is_empty() {
             bail!("no [[service]] entries in config");
         }
@@ -353,7 +358,7 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         .services
         .iter()
         .map(|s| s.video_kbps.unwrap_or(0) as f64 + s.audio_kbps as f64 + if has_teletext(s) { TELETEXT_KBPS / 1.10 } else { 0.0 }
-                + if s.mheg.is_some() { super::remux::OC_KBPS / 1.10 } else { 0.0 })
+                + s.mheg.as_ref().map(|m| m.kbps() / 1.10).unwrap_or(0.0))
         .sum::<f64>()
         * 1000.0;
     let auto_video: Vec<usize> = cfg
@@ -390,7 +395,7 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         let mux_bps = (((vk + ak) as f64 * 1000.0 * overhead + per_service_fixed) / 1000.0).ceil() as u32 * 1000;
         total += mux_bps as f64
             + if has_teletext(s) { TELETEXT_KBPS * 1000.0 } else { 0.0 }
-            + if s.mheg.is_some() { super::remux::OC_KBPS * 1000.0 } else { 0.0 };
+            + s.mheg.as_ref().map(|m| m.kbps() * 1000.0).unwrap_or(0.0);
         let service_id = service_id_for(s, i);
         // PIDs follow the service id, so adding/removing/reordering channels never moves a running one
         let slot = service_id as usize % 224;
