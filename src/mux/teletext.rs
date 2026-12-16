@@ -11,6 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
+/// Characters available for the channel name in the header row.
+pub const HEADER_NAME_LEN: usize = 11;
+
 #[derive(Clone, Debug)]
 pub struct Page {
     /// magazine 1..8
@@ -259,7 +262,7 @@ impl Carousel {
             next_page: 0,
             stamp: 0,
             last_check: Instant::now(),
-            label: label.chars().take(8).collect(),
+            label: label.chars().take(HEADER_NAME_LEN).collect(),
             first_page: (1, 0),
         };
         c.reload(true);
@@ -322,13 +325,30 @@ impl Carousel {
         self.next_page = 0;
     }
 
-    fn header_text(&self, p: &Page) -> [u8; 32] {
+    /// Header row after the page number the TV draws itself:
+    /// green channel name, white date, yellow clock.
+    fn header_text(&self, _p: &Page) -> [u8; 32] {
         let now = chrono::Local::now();
-        let pn = format!("{}{:02X}", p.mag, p.page);
-        let s = format!("{:<8} {:>3} {} {}", self.label, pn, now.format("%a %d %b"), now.format("%H:%M/%S"));
         let mut t = [b' '; 32];
-        for (i, c) in s.bytes().take(32).enumerate() {
-            t[i] = c;
+        let mut n = 0;
+        let mut put = |c: u8| {
+            if n < 32 {
+                t[n] = c;
+                n += 1;
+            }
+        };
+        put(0x02); // alpha green
+        let name: Vec<u8> = self.label.chars().map(|c| latin1_to_teletext(if (c as u32) < 0x100 { c as u32 as u8 } else { b'?' })).collect();
+        for i in 0..HEADER_NAME_LEN {
+            put(*name.get(i).unwrap_or(&b' '));
+        }
+        put(0x07); // alpha white
+        for c in now.format("%a %d %b").to_string().bytes() {
+            put(c);
+        }
+        put(0x03); // alpha yellow
+        for c in now.format("%H:%M/%S").to_string().bytes() {
+            put(c);
         }
         t
     }

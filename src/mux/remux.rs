@@ -93,7 +93,8 @@ pub struct InputOpts {
     /// video is passed through: learn the real codec from the encoder's PMT (HD flag for the type)
     pub snoop_type: Option<bool>,
     /// insert teletext from this folder of .tti files, on this PID
-    pub teletext: Option<(std::path::PathBuf, u16)>,
+    /// (folder, PID, name shown in the header row)
+    pub teletext: Option<(std::path::PathBuf, u16, String)>,
     /// source arrives in bursts (HLS segments): buffer more before starting and allow a deeper queue
     pub bursty: bool,
 }
@@ -133,7 +134,7 @@ impl Remux {
     }
 
     pub fn add_input(&mut self, sid: u16, name: &str, q: SharedQueue, rate_bps: f64, opts: InputOpts) {
-        let teletext = opts.teletext.as_ref().map(|(dir, _)| (super::teletext::Carousel::new(dir, &self.info.network_name), 0u8, 0.0));
+        let teletext = opts.teletext.as_ref().map(|(dir, _, label)| (super::teletext::Carousel::new(dir, label), 0u8, 0.0));
         self.inputs.push(InputState {
             sid,
             q,
@@ -322,7 +323,7 @@ impl Remux {
                 inp.last_pcr = Some((t, pcr));
             }
             if is_pmt {
-                if let (Some((_, tt_pid)), Some((car, _, _))) = (&inp.opts.teletext, &inp.teletext) {
+                if let (Some((_, tt_pid, _)), Some((car, _, _))) = (&inp.opts.teletext, &inp.teletext) {
                     let (m, p) = car.first_page;
                     add_es_to_pmt(&mut pk, 0x06, *tt_pid, &super::teletext::descriptor(m, p));
                 }

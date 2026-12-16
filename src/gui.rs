@@ -612,6 +612,15 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
             }
         });
         ui.end_row();
+        if s.teletext.is_some() {
+            ui.label("Teletext header name").on_hover_text("Shown in green at the top of every page, before the date and clock (11 characters fit)");
+            let mut t = s.teletext_name.clone().unwrap_or_default();
+            if ui.add(egui::TextEdit::singleline(&mut t).desired_width(160.0).char_limit(11).hint_text(s.name.chars().take(11).collect::<String>())).changed() {
+                s.teletext_name = if t.trim().is_empty() { None } else { Some(t) };
+                ch = true;
+            }
+            ui.end_row();
+        }
         ui.label("Provider");
         let mut prov = s.provider.clone().unwrap_or_default();
         if ui.add(egui::TextEdit::singleline(&mut prov).desired_width(320.0).hint_text("(network's provider)")).changed() {

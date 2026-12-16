@@ -129,6 +129,9 @@ pub struct Service {
     /// folder of .tti teletext pages (wxTED / edit.tf / VBIT format) sent with this channel
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub teletext: Option<String>,
+    /// name in the teletext header row (default: the channel name; 11 characters fit)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teletext_name: Option<String>,
     /// hide from the receiver's channel list (still tunable by number on most TVs)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
@@ -310,7 +313,7 @@ pub struct Planned {
     /// video passed through: the remux reads the real codec from the encoder's PMT
     pub copy: bool,
     /// teletext folder (resolved) and its PID
-    pub teletext: Option<(std::path::PathBuf, u16)>,
+    pub teletext: Option<(std::path::PathBuf, u16, String)>,
     pub hd: bool,
     /// HLS source: segments arrive in bursts
     pub bursty: bool,
@@ -539,7 +542,10 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
                 let u = u.to_ascii_lowercase();
                 u.contains(".m3u8") || u.contains("/hls")
             }),
-            teletext: s.teletext.as_ref().filter(|_| has_teletext(s)).map(|d| (std::path::PathBuf::from(d), es_pid + 0x0e)),
+            teletext: s.teletext.as_ref().filter(|_| has_teletext(s)).map(|d| {
+                let label = s.teletext_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| s.name.clone());
+                (std::path::PathBuf::from(d), es_pid + 0x0e, label)
+            }),
         });
     }
     if total > budget {

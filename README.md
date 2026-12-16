@@ -47,7 +47,7 @@ See `examples/channels.toml`. Per service:
 | `video_codec` | `h264`, `mpeg2`, `hevc` (DVB-T2-era tuners only) or `copy`. Default: H.264 if available. `copy` passes the source's video through untouched, which costs almost no CPU and suits TVHeadend channels; `video_kbps` is then the space reserved for it. |
 | `resolution`, `fps`, `aspect` | `"1280x720"` etc., `25`/`50` (50 costs about twice the CPU), `"16:9"`/`"4:3"` |
 | `audio_codec`, `x264_preset`, `gop` | `mp2`/`aac`/`ac3`/`copy`, `ultrafast`…`medium` (also used for x265), keyframe interval in frames |
-| `teletext` | Folder of `.tti` pages (wxTED / edit.tf / VBIT format). Sent as DVB teletext (about 76 kbit/s). Files are re-read every few seconds while on air. |
+| `teletext`, `teletext_name` | Folder of `.tti` pages (wxTED / edit.tf / VBIT format). Sent as DVB teletext (about 76 kbit/s). Files are re-read every few seconds while on air. |
 | `provider`, `hidden` | Provider name for this channel (default: the network's), and whether to hide it from the TV's list |
 | `video_kbps` / `audio_kbps` | Fixed rates. Leave `video_kbps` out to share the spare capacity automatically. |
 | `lcn`, `service_id` | Channel number shown on the TV, and the DVB service id (default `0x100 + lcn`; PIDs follow it) |
