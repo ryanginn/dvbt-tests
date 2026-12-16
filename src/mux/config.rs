@@ -26,6 +26,10 @@ pub struct SecondMux {
     pub frequency_mhz: f64,
     #[serde(default = "d_tsid2")]
     pub transport_stream_id: u16,
+    /// its own network id / original network id / names (absent: same as the first;
+    /// its transport_stream_id is ignored, the one above counts)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
 }
@@ -319,6 +323,9 @@ video_kbps = 2500
         let m = self.second.as_ref()?;
         let mut c = self.first();
         c.transmitter.frequency_mhz = m.frequency_mhz;
+        if let Some(n) = &m.network {
+            c.network = n.clone();
+        }
         c.network.transport_stream_id = m.transport_stream_id;
         c.services = m.services.clone();
         Some(c)
@@ -331,8 +338,9 @@ video_kbps = 2500
         if ((f2 - f1).abs() - bw).abs() > 0.001 {
             bail!("the second multiplex must be on the channel right next to the first ({:.3} or {:.3} MHz)", f1 - bw, f1 + bw);
         }
-        if m.transport_stream_id == self.network.transport_stream_id {
-            bail!("the two multiplexes need different transport stream ids");
+        let onid2 = m.network.as_ref().map(|n| n.original_network_id).unwrap_or(self.network.original_network_id);
+        if m.transport_stream_id == self.network.transport_stream_id && onid2 == self.network.original_network_id {
+            bail!("the two multiplexes need different transport stream ids (or different original network ids)");
         }
         if m.services.is_empty() {
             bail!("the second multiplex has no channels");
@@ -653,7 +661,8 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         if s.audio_codec_name() == "copy" {
             push(&mut a, &["-c:a", "copy"]);
         } else {
-            push(&mut a, &["-c:a", s.audio_codec_name(), "-b:a", &format!("{ak}k"), "-ar", "48000", "-ac", "2"]);
+            // the encoder gets the channel's audio rate only (`ak` also holds room for extra tracks/subtitles)
+            push(&mut a, &["-c:a", s.audio_codec_name(), "-b:a", &format!("{}k", encoder_audio_kbps(s.audio_codec_name(), s.audio_kbps)), "-ar", "48000", "-ac", "2"]);
         }
         push(&mut a, &["-f", "mpegts", "-muxrate", &mux_bps.to_string()]);
         push(&mut a, &["-mpegts_service_id", &service_id.to_string()]);
@@ -694,6 +703,15 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         );
     }
     Ok(out)
+}
+
+/// MP2 only takes fixed bitrates: snap to the nearest one.
+fn encoder_audio_kbps(codec: &str, kbps: u32) -> u32 {
+    if codec != "mp2" {
+        return kbps;
+    }
+    const MP2: [u32; 14] = [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
+    *MP2.iter().min_by_key(|r| r.abs_diff(kbps)).unwrap()
 }
 
 fn add_input(a: &mut Vec<String>, s: &Service, src: &str) {
@@ -786,5 +804,35 @@ mod tests {
             assert!(!is_live_ts_url(u), "{u}");
         }
         assert!(is_segmented_url("http://129.151.86.129:4500/bbcone.mpd"));
+    }
+
+    #[test]
+    fn mp2_rate_is_always_valid() {
+        assert_eq!(encoder_audio_kbps("mp2", 232), 224);
+        assert_eq!(encoder_audio_kbps("mp2", 192), 192);
+        assert_eq!(encoder_audio_kbps("mp2", 500), 384);
+        assert_eq!(encoder_audio_kbps("aac", 232), 232);
+    }
+
+    #[test]
+    fn second_mux_own_network() {
+        let mut c = Config::starter();
+        let mut s = c.services[0].clone();
+        s.lcn = 50;
+        let mut n = c.network.clone();
+        n.network_id = 0x3002;
+        n.original_network_id = 0x233a;
+        n.network_name = "Second".into();
+        n.provider = "Other".into();
+        n.transport_stream_id = 99;
+        c.second = Some(SecondMux { frequency_mhz: c.transmitter.frequency_mhz + 8.0, transport_stream_id: c.network.transport_stream_id, network: Some(n), services: vec![s] });
+        // same tsid is fine on another original network
+        assert!(c.dual().is_ok(), "{:?}", c.dual());
+        let c2 = c.second_config().unwrap();
+        assert_eq!((c2.network.network_id, c2.network.original_network_id, c2.network.network_name.as_str(), c2.network.provider.as_str()), (0x3002, 0x233a, "Second", "Other"));
+        assert_eq!(c2.network.transport_stream_id, c.network.transport_stream_id);
+        let text = toml::to_string(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.second.unwrap().network.unwrap().network_name, "Second");
     }
 }

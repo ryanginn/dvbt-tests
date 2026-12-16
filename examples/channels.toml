@@ -284,6 +284,13 @@ source = "slides/slide3.jpg"
 # frequency_mhz = 514.0      # first multiplex + 8 MHz (or - 8 MHz for the channel below)
 # transport_stream_id = 2
 #
+# # optional: its own network (leave out to share the first's)
+# [second.network]
+# network_id = 0x3002
+# original_network_id = 0x2174
+# network_name = "Second Network"
+# provider = "Second"
+#
 # [[second.service]]
 # name = "Second Mux TV"
 # lcn = 10

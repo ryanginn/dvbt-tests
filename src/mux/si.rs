@@ -105,6 +105,7 @@ pub struct ServiceInfo {
     pub eit: bool,
 }
 
+#[derive(Clone)]
 pub struct MuxInfo {
     pub tsid: u16,
     pub onid: u16,
@@ -125,6 +126,9 @@ pub struct MuxInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub struct OtherTs {
     pub tsid: u16,
+    pub onid: u16,
+    /// only multiplexes of the same network are listed in the NIT
+    pub network_id: u16,
     pub frequency_hz: u64,
     /// (service_id, service_type, lcn, visible)
     pub services: Vec<(u16, u8, u16, bool)>,
@@ -170,14 +174,16 @@ pub fn nit(m: &MuxInfo) -> Vec<u8> {
     // transport stream loop: this multiplex, then the network's others
     let own = OtherTs {
         tsid: m.tsid,
+        onid: m.onid,
+        network_id: m.network_id,
         frequency_hz: m.frequency_hz,
         services: m.services.iter().map(|s| (s.service_id, s.service_type, s.lcn, s.visible)).collect(),
     };
     let mut ts = Vec::new();
-    for o in std::iter::once(&own).chain(m.others.iter()) {
+    for o in std::iter::once(&own).chain(m.others.iter().filter(|o| o.network_id == m.network_id)) {
         let td = nit_ts_descriptors(m, o);
         ts.extend_from_slice(&o.tsid.to_be_bytes());
-        ts.extend_from_slice(&m.onid.to_be_bytes());
+        ts.extend_from_slice(&o.onid.to_be_bytes());
         ts.extend_from_slice(&(0xf000u16 | td.len() as u16).to_be_bytes());
         ts.extend_from_slice(&td);
     }
@@ -323,7 +329,7 @@ mod tests {
             lcn_pds: Some(0x28),
             params: Params::default(),
             version: 3,
-            others: vec![OtherTs { tsid: 2, frequency_hz: 514_000_000, services: vec![(0x105, 0x19, 5, true)] }],
+            others: vec![OtherTs { tsid: 2, onid: 0x2174, network_id: 0xff01, frequency_hz: 514_000_000, services: vec![(0x105, 0x19, 5, true)] }],
         };
         for (sec, b1) in [(pat(&m), 0xb0), (sdt(&m), 0xf0), (nit(&m), 0xf0)] {
             assert_eq!(crc32_mpeg(&sec), 0, "table 0x{:02x}", sec[0]);
@@ -336,6 +342,12 @@ mod tests {
         let has = |pat: &[u8]| n.windows(pat.len()).any(|w| w == pat);
         assert!(has(&(506_000_000u32 / 10).to_be_bytes()) && has(&(514_000_000u32 / 10).to_be_bytes()));
         assert!(has(&[0x01, 0x05, 0xfc, 0x05])); // service 0x105 -> LCN 5, visible
+        // a multiplex of another network is not listed
+        let mut m2 = m.clone();
+        m2.others[0].network_id = 0x3002;
+        let n2 = nit(&m2);
+        assert!(!n2.windows(4).any(|w| w == (514_000_000u32 / 10).to_be_bytes()));
+        assert_eq!(crc32_mpeg(&n2), 0);
     }
     #[test]
     fn mjd() {

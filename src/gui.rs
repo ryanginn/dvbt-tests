@@ -288,7 +288,7 @@ impl App {
                             s.name = format!("Channel {}", first_lcn + 1);
                             s.lcn = first_lcn + 1;
                             s.video_kbps = None;
-                            SecondMux { frequency_mhz: f, transport_stream_id: tsid, services: vec![s] }
+                            SecondMux { frequency_mhz: f, transport_stream_id: tsid, network: None, services: vec![s] }
                         });
                         m.frequency_mhz = f;
                         self.cfg.second = Some(m);
@@ -403,7 +403,41 @@ impl App {
 
         ui.add_space(10.0);
         egui::CollapsingHeader::new("Network & provider (NIT / SDT)").default_open(true).show(ui, |ui| {
-            let n = &mut self.cfg.network;
+            // with two multiplexes: pick which one these settings are for (follows the channel tabs)
+            if self.cfg.second.is_some() {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.mux, 0, "Multiplex 1");
+                    ui.selectable_value(&mut self.mux, 1, "Multiplex 2");
+                });
+            }
+            let first_net = self.cfg.network.clone();
+            let mux = self.mux;
+            let mut tsid = if mux == 1 { self.cfg.second.as_ref().map(|m| m.transport_stream_id).unwrap_or(2) } else { first_net.transport_stream_id };
+            let n: &mut config::Network = match (self.mux, self.cfg.second.as_mut()) {
+                (1, Some(m)) => {
+                    let mut own = m.network.is_some();
+                    if ui
+                        .checkbox(&mut own, "Own network settings")
+                        .on_hover_text("Off: multiplex 2 uses multiplex 1's network id, names and provider (one network, each TV lists both). On: its own network id, original network id, network name and provider.")
+                        .changed()
+                    {
+                        m.network = own.then(|| first_net.clone());
+                        ch = true;
+                    }
+                    match m.network.as_mut() {
+                        Some(n) => n,
+                        None => {
+                            ui.label(RichText::new(format!("Same as multiplex 1: {} / {}", first_net.network_name, first_net.provider)).weak());
+                            ui.horizontal(|ui| {
+                                ui.label("Transport stream ID");
+                                ch |= ui.add(egui::DragValue::new(&mut m.transport_stream_id)).changed();
+                            });
+                            return;
+                        }
+                    }
+                }
+                _ => &mut self.cfg.network,
+            };
             egui::Grid::new("net").num_columns(2).show(ui, |ui| {
                 ui.label("Country preset").on_hover_text("Sets the original network ID to the country's DVB-T value (0x2000 + ISO country code) and the matching channel-number format. Some TVs ignore networks from another country.");
                 ui.horizontal(|ui| {
@@ -441,9 +475,13 @@ impl App {
                 ch |= ui.add(egui::DragValue::new(&mut n.original_network_id).hexadecimal(4, false, true)).changed();
                 ui.end_row();
                 ui.label("Transport stream ID");
-                ch |= ui.add(egui::DragValue::new(&mut n.transport_stream_id)).changed();
+                ch |= ui.add(egui::DragValue::new(&mut tsid)).changed();
                 ui.end_row();
             });
+            match (mux, self.cfg.second.as_mut()) {
+                (1, Some(m)) => m.transport_stream_id = tsid,
+                _ => self.cfg.network.transport_stream_id = tsid,
+            }
             ui.label(RichText::new("Changes go out live with \"Apply changes to air\"; most TVs need a rescan to show new names.").weak().small());
         });
         ui.add_space(10.0);

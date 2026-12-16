@@ -4,6 +4,7 @@ pub mod teletext;
 pub mod mheg;
 pub mod carousel;
 pub mod news;
+pub mod dash;
 pub mod epg;
 pub mod si;
 
@@ -165,10 +166,12 @@ impl Runner {
         let (stop2, child2, p2) = (stop.clone(), child.clone(), p.clone());
         std::thread::spawn(move || {
             let p = p2;
+            // DASH inputs go through our helper (ffmpeg's own DASH reader trips on real manifests)
+            let args = dash::localize_args(&p.ffmpeg_args, &p.name);
             let mut generation = 0u32;
             while !stop2.load(Ordering::Relaxed) {
                 let spawned = encoder_process(&mut Command::new(&ffmpeg))
-                    .args(&p.ffmpeg_args)
+                    .args(&args)
                     .stdin(if p.epg_url.is_some() { Stdio::piped() } else { Stdio::null() })
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -267,6 +270,8 @@ impl Runner {
 pub fn ts_summary(cfg: &Config, planned: &[Planned]) -> si::OtherTs {
     si::OtherTs {
         tsid: cfg.network.transport_stream_id,
+        onid: cfg.network.original_network_id,
+        network_id: cfg.network.network_id,
         frequency_hz: (cfg.transmitter.frequency_mhz * 1e6).round() as u64,
         services: planned.iter().map(|p| (p.service_id, p.service_type, p.lcn, p.visible)).collect(),
     }
