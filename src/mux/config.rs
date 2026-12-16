@@ -2,10 +2,10 @@
 
 use crate::dvbt::params::*;
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub transmitter: Transmitter,
@@ -15,7 +15,7 @@ pub struct Config {
     pub services: Vec<Service>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Transmitter {
     pub frequency_mhz: f64,
@@ -29,6 +29,7 @@ pub struct Transmitter {
     pub code_rate: String,
     #[serde(default = "d_guard")]
     pub guard: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_id: Option<u16>,
     /// HackRF TX VGA gain 0-47 dB
     #[serde(default = "d_txvga")]
@@ -52,7 +53,7 @@ fn d_txvga() -> u32 { 20 }
 fn d_rms() -> f32 { 22.0 }
 fn d_os() -> u32 { 1 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Network {
     #[serde(default = "d_nid")]
@@ -76,7 +77,7 @@ impl Default for Network {
     }
 }
 
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     /// H.264 SD 720x576
@@ -87,7 +88,7 @@ pub enum Kind {
     Radio,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Service {
     pub name: String,
@@ -98,22 +99,27 @@ pub struct Service {
     /// a local file, or "test" for a generated test pattern + tone.
     pub source: String,
     /// Optional separate audio source (e.g. a radio stream when using `slides`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_source: Option<String>,
     /// Directory of JPEG/PNG slides shown as a slideshow (makes the service a TV service).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slides: Option<String>,
     #[serde(default = "d_slide_secs")]
     pub slide_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_kbps: Option<u32>,
     #[serde(default = "d_akbps")]
     pub audio_kbps: u32,
     /// pace input at native speed (default: true for local files and "test")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realtime: Option<bool>,
     /// which audio track of the source to use (0-based)
     #[serde(default)]
     pub audio_track: u32,
     /// extra ffmpeg args placed before -i
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_args: Vec<String>,
 }
 fn d_kind() -> Kind { Kind::Tv }
@@ -128,6 +134,29 @@ impl Config {
             bail!("no [[service]] entries in config");
         }
         Ok(c)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let s = toml::to_string_pretty(self).context("serialising config")?;
+        std::fs::write(path, s).with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// A starter line-up: one test card.
+    pub fn starter() -> Self {
+        toml::from_str(
+            r#"
+[transmitter]
+frequency_mhz = 506.0
+tx_gain_db = 10
+[[service]]
+name = "Test Card"
+lcn = 1
+kind = "tv"
+source = "test"
+video_kbps = 2500
+"#,
+        )
+        .unwrap()
     }
 
     pub fn params(&self) -> Result<Params> {
@@ -162,7 +191,25 @@ fn is_local(src: &str) -> bool {
     !src.contains("://")
 }
 
-pub fn plan(cfg: &Config, payload_bps: f64) -> Result<Vec<Planned>> {
+/// Bitrate plan only (no side effects): used by the GUI on every frame.
+pub fn plan_rates(cfg: &Config, payload_bps: f64) -> Result<Vec<Planned>> {
+    plan_inner(cfg, payload_bps, None, false)
+}
+
+/// Full plan including ffmpeg arguments. Relative paths in sources/slides are
+/// resolved against `base_dir` (the folder of the config file).
+pub fn plan(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>) -> Result<Vec<Planned>> {
+    plan_inner(cfg, payload_bps, base_dir, true)
+}
+
+fn resolve(base: Option<&Path>, p: &str) -> String {
+    match base {
+        Some(b) if is_local(p) && p != "test" && Path::new(p).is_relative() => b.join(p).to_string_lossy().to_string(),
+        _ => p.to_string(),
+    }
+}
+
+fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_args: bool) -> Result<Vec<Planned>> {
     // budget: payload minus SI allowance, minus 2% safety
     let budget = payload_bps * 0.98 - 60_000.0;
     let fixed: f64 = cfg
@@ -213,12 +260,19 @@ pub fn plan(cfg: &Config, payload_bps: f64) -> Result<Vec<Planned>> {
         };
 
         let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into(), "-nostdin".into()];
+        let s = &{
+            let mut s = s.clone();
+            s.source = resolve(base_dir, &s.source);
+            s.audio_source = s.audio_source.as_deref().map(|x| resolve(base_dir, x));
+            s.slides = s.slides.as_deref().map(|x| resolve(base_dir, x));
+            s
+        };
         let push = |a: &mut Vec<String>, xs: &[&str]| a.extend(xs.iter().map(|x| x.to_string()));
         let (w, h) = if s.kind == Kind::Hd { (1920, 1080) } else { (720, 576) };
         let mut audio_input = 0;
         let sine = format!("sine=frequency={}:sample_rate=48000", 440 + 110 * i);
         if let Some(dir) = &s.slides {
-            let list = slides_playlist(dir, s.slide_seconds, service_id_for(s, i))?;
+            let list = if build_args { slides_playlist(dir, s.slide_seconds, service_id_for(s, i))? } else { String::new() };
             push(&mut a, &["-re", "-stream_loop", "-1", "-f", "concat", "-safe", "0", "-i", &list]);
             let src = s.audio_source.as_deref().unwrap_or(&s.source);
             if src == "test" {
@@ -274,7 +328,7 @@ pub fn plan(cfg: &Config, payload_bps: f64) -> Result<Vec<Planned>> {
             video_kbps: vk,
             audio_kbps: ak,
             mux_bps,
-            ffmpeg_args: a,
+            ffmpeg_args: if build_args { a } else { Vec::new() },
         });
     }
     if total > budget {
@@ -339,7 +393,7 @@ fn slides_playlist(dir: &str, secs: u32, sid: u16) -> Result<String> {
         bail!("no .jpg/.png slides in {dir}");
     }
     if skipped > 0 {
-        eprintln!("[plan] {dir}: using {} .{want} slides, skipping {skipped} of the other format", files.len());
+        crate::logln!("[plan] {dir}: using {} .{want} slides, skipping {skipped} of the other format", files.len());
     }
     let mut s = String::from("ffconcat version 1.0\n");
     for f in files.iter() {

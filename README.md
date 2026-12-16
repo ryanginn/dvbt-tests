@@ -14,23 +14,24 @@ TVHeadend / HLS / RTMP / files / slides ──ffmpeg──► CBR remux + DVB SI
 - **Loopback.** A test receiver in `src/dvbt/rx.rs` decodes the transmitter's 8-bit IQ back to a transport stream identical to the input, for all 30 mode/constellation/rate combinations.
 - **Mux quality.** PCR accuracy is within 0.2 µs (the DVB limit is 0.5 µs) and there are zero continuity errors.
 - **Full chain.** Channels built from feeds → mux → modulator → IQ → test receiver → all 3 test channels decode (`decoded_channels.png`).
+- **GUI** checked under a virtual X display: line-up editing, Start/Stop, per-channel status, clean errors without a HackRF.
 - **Not yet tested:** a real HackRF, a real tuner, and the Windows `.exe` on real Windows.
 
 ## Windows quick start
 
-1. **ffmpeg.** Get a full build (for example gyan.dev "full") and put `ffmpeg.exe` on PATH, or set `DVBT_FFMPEG=C:\path\to\ffmpeg.exe`.
-2. **HackRF DLLs.** You need `hackrf.dll` and its dependencies (`libusb-1.0.dll`, and `pthreadVC2.dll` on some builds). They come with radioconda (`Library\bin`) or PothosSDR (`bin`).
-   - Copy them next to `dvbt-tx.exe`, or set `DVBT_HACKRF_LIB=C:\...\hackrf.dll`.
-   - If `hackrf_info` can't see the board, install the WinUSB driver with Zadig.
-3. **Wiring.** **Use coax, not an antenna**: HackRF TX → 20–30 dB attenuator → Xbox tuner's aerial input. Transmitting over the air on UHF TV channels needs a ComReg licence.
-4. **Run it:**
+1. Download/unzip `dvbt-tx-windows.zip` (build it with `tools/package-windows.sh`). It contains `dvbt-tx.exe`, `hackrf.dll`, `libusb-1.0.dll` and `libwinpthread-1.dll` (built from the official source releases by `tools/build-windows-deps.sh`; licences in `licenses/`).
+2. `ffmpeg.exe` on PATH (or set `DVBT_FFMPEG=C:\path\to\ffmpeg.exe`).
+3. **Double-click `dvbt-tx.exe`**: the window opens with the line-up from `channels.toml` next to it.
+   - Edit channels (TVHeadend link, HLS, RTMP, file, test pattern, radio + slideshow folder), channel numbers and bitrates.
+   - Pick the UHF channel, modulation and HackRF gain on the left; the bar shows how full the multiplex is.
+   - **Check HackRF**, then **Start transmitting**. Per-channel status and the log show underneath.
+   - **Record 30 s test .ts…** builds the multiplex without transmitting, to check channels in VLC.
+   - If the HackRF isn't found, install the WinUSB driver for "HackRF One" with Zadig.
+4. **Use coax, not an antenna**: HackRF TX → 20–30 dB attenuator → Xbox tuner aerial input. On-air use of UHF TV channels needs a ComReg licence.
+5. Tune the tuner to the channel shown (default UHF 25 = 506 MHz, 8 MHz), e.g. in VLC: `dvb-t://frequency=506000000:bandwidth=8`.
 
-   ```
-   dvbt-tx plan channels.toml      # check bitrates and the ffmpeg command for each channel
-   dvbt-tx mux  channels.toml -o test.ts --seconds 30   # optional: open test.ts in VLC first
-   dvbt-tx run  channels.toml      # on air
-   ```
-5. **Tune the Xbox tuner.** In VLC use `dvb-t://frequency=506000000:bandwidth=8`, or scan UHF channel 25 in DVBViewer, ProgDVB or similar. You should see "Test Card", "Test HD" and "Radio Slides" on LCNs 1–3.
+The command line still works (`dvbt-tx plan|mux|run|modulate|rates`, see `--help`). Setting `DVBT_IQ_OUT=file.cs8`
+makes the GUI's Start button write HackRF samples to a file instead (testing without a HackRF).
 
 ## channels.toml
 
@@ -70,5 +71,6 @@ Transmitter settings:
 cargo test --release                 # unit tests + loopback through the test receiver
 cargo build --release --target x86_64-pc-windows-gnu    # Windows exe from Linux
 tools/oracle/runall.sh               # compare against GNU Radio (dev only, needs gnuradio)
+tools/package-windows.sh             # Windows zip incl. hackrf/libusb DLLs (needs mingw-w64, cmake)
 python3 tools/oracle/tscheck.py capture.ts 24128342     # CC errors / PCR accuracy of a TS
 ```

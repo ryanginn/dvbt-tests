@@ -113,6 +113,25 @@ impl Remux {
         self.inputs.push(InputState { q, rate: rate_bps, anchor: None, generation: u32::MAX, name: name.to_string() });
     }
 
+    /// (name, state, seconds buffered) for every input.
+    pub fn channel_status(&self) -> Vec<(String, &'static str, f64)> {
+        self.inputs
+            .iter()
+            .map(|inp| {
+                let g = inp.q.lock().unwrap();
+                let buffered = g.q.front().map(|f| (g.last_idx - f.idx) as f64 * 1504.0 / inp.rate).unwrap_or(0.0);
+                let state = if inp.anchor.is_some() {
+                    if g.q.is_empty() { "waiting for data" } else { "on air" }
+                } else if g.last_idx == 0 && g.q.is_empty() {
+                    "starting encoder"
+                } else {
+                    "buffering"
+                };
+                (inp.name.clone(), state, buffered)
+            })
+            .collect()
+    }
+
     fn t_now(&self) -> f64 {
         self.n as f64 * 1504.0 / self.rate
     }
@@ -167,7 +186,7 @@ impl Remux {
                         if span >= self.prebuffer {
                             inp.anchor = Some(t - front.idx as f64 * pkt_t);
                             if self.log {
-                                eprintln!("[mux] {}: started ({:.2}s buffered)", inp.name, span);
+                                crate::logln!("[mux] {}: started ({:.2}s buffered)", inp.name, span);
                             }
                         }
                     }
@@ -176,14 +195,14 @@ impl Remux {
                     let due_last = a + g.last_idx as f64 * pkt_t;
                     if g.q.is_empty() && t > due_last + 0.3 && !g.eof {
                         if self.log {
-                            eprintln!("[mux] {}: underrun, rebuffering", inp.name);
+                            crate::logln!("[mux] {}: underrun, rebuffering", inp.name);
                         }
                         inp.anchor = None;
                     } else if let Some(front) = g.q.front() {
                         let buffered = (g.last_idx - front.idx) as f64 * pkt_t;
                         if buffered > 4.0 {
                             if self.log {
-                                eprintln!("[mux] {}: input running fast ({buffered:.1}s queued), resyncing", inp.name);
+                                crate::logln!("[mux] {}: input running fast ({buffered:.1}s queued), resyncing", inp.name);
                             }
                             while let Some(f) = g.q.front() {
                                 if (g.last_idx - f.idx) as f64 * pkt_t > self.prebuffer {

@@ -1,0 +1,619 @@
+//! Desktop GUI: edit the channel line-up and transmitter settings, then go on air.
+
+use dvbt_tx::dvbt::params::Params;
+use dvbt_tx::engine::{Engine, RunOptions, Target};
+use dvbt_tx::hackrf::HackRf;
+use dvbt_tx::mux::config::{self, Config, Kind, Service};
+use eframe::egui::{self, Color32, RichText};
+use std::path::PathBuf;
+
+const MODES: [&str; 2] = ["8k", "2k"];
+const CONSTS: [&str; 3] = ["64qam", "16qam", "qpsk"];
+const RATES: [&str; 5] = ["1/2", "2/3", "3/4", "5/6", "7/8"];
+const GUARDS: [&str; 4] = ["1/32", "1/16", "1/8", "1/4"];
+
+pub fn run() -> anyhow::Result<()> {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("dvbt-tx - DVB-T transmitter")
+            .with_inner_size([1180.0, 780.0])
+            .with_min_inner_size([900.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native("dvbt-tx", opts, Box::new(|_cc| Ok(Box::new(App::new()))))
+        .map_err(|e| anyhow::anyhow!("could not open the window: {e}"))
+}
+
+struct App {
+    cfg: Config,
+    path: Option<PathBuf>,
+    dirty: bool,
+    selected: usize,
+    engine: Option<Engine>,
+    hackrf_info: Option<(bool, String)>,
+    message: Option<(bool, String)>,
+    log_seen: u64,
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()))
+}
+
+impl App {
+    fn new() -> Self {
+        // load channels.toml from next to the exe, else the current folder, else a starter line-up
+        let candidates: Vec<PathBuf> = [exe_dir(), std::env::current_dir().ok()]
+            .into_iter()
+            .flatten()
+            .map(|d| d.join("channels.toml"))
+            .collect();
+        let mut app = App {
+            cfg: Config::starter(),
+            path: None,
+            dirty: false,
+            selected: 0,
+            engine: None,
+            hackrf_info: None,
+            message: None,
+            log_seen: 0,
+        };
+        for c in candidates {
+            if c.exists() {
+                app.load(c);
+                break;
+            }
+        }
+        app
+    }
+
+    fn load(&mut self, p: PathBuf) {
+        match Config::load(&p) {
+            Ok(c) => {
+                self.cfg = c;
+                self.message = Some((true, format!("Loaded {}", p.display())));
+                self.path = Some(p);
+                self.dirty = false;
+                self.selected = 0;
+            }
+            Err(e) => self.message = Some((false, format!("{e:#}"))),
+        }
+    }
+
+    fn save(&mut self, as_new: bool) {
+        let path = if as_new || self.path.is_none() {
+            let mut d = rfd::FileDialog::new().add_filter("Channel line-up", &["toml"]).set_file_name("channels.toml");
+            if let Some(dir) = self.base_dir() {
+                d = d.set_directory(dir);
+            }
+            d.save_file()
+        } else {
+            self.path.clone()
+        };
+        if let Some(p) = path {
+            match self.cfg.save(&p) {
+                Ok(()) => {
+                    self.message = Some((true, format!("Saved {}", p.display())));
+                    self.path = Some(p);
+                    self.dirty = false;
+                }
+                Err(e) => self.message = Some((false, format!("{e:#}"))),
+            }
+        }
+    }
+
+    fn base_dir(&self) -> Option<PathBuf> {
+        self.path.as_ref().and_then(|p| p.parent().map(|p| p.to_path_buf())).or_else(exe_dir)
+    }
+
+    fn running(&self) -> bool {
+        self.engine.as_ref().map(|e| e.is_running()).unwrap_or(false)
+    }
+
+    fn start(&mut self, target: Target, seconds: Option<f64>) {
+        self.engine = Some(Engine::start(self.cfg.clone(), target, RunOptions { seconds, base_dir: self.base_dir() }));
+        self.message = None;
+    }
+}
+
+fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[&str]) -> bool {
+    let mut changed = false;
+    egui::ComboBox::new(id, "").selected_text(value.as_str()).width(90.0).show_ui(ui, |ui| {
+        for o in options {
+            changed |= ui.selectable_value(value, o.to_string(), *o).changed();
+        }
+    });
+    changed
+}
+
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Tv => "TV (SD)",
+        Kind::Hd => "TV (HD)",
+        Kind::Radio => "Radio",
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let running = self.running();
+        if self.engine.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if let Some(e) = &self.engine {
+                e.request_stop();
+            }
+        }
+
+        // ---------------- top bar
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("dvbt-tx");
+                ui.separator();
+                ui.add_enabled_ui(!running, |ui| {
+                    if ui.button("New").clicked() {
+                        self.cfg = Config::starter();
+                        self.path = None;
+                        self.selected = 0;
+                        self.dirty = true;
+                    }
+                    if ui.button("Open…").clicked() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Channel line-up", &["toml"]).pick_file() {
+                            self.load(p);
+                        }
+                    }
+                });
+                if ui.button("Save").clicked() {
+                    self.save(false);
+                }
+                if ui.button("Save as…").clicked() {
+                    self.save(true);
+                }
+                let name = self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(unsaved line-up)".into());
+                ui.label(RichText::new(format!("{name}{}", if self.dirty { "  (unsaved changes)" } else { "" })).weak());
+            });
+        });
+
+        // ---------------- bottom: controls, status, log
+        egui::Panel::bottom("bottom").resizable(true).default_size(260.0).show(ui, |ui| {
+            self.controls(ui);
+        });
+
+        // ---------------- left: transmitter
+        egui::Panel::left("left").resizable(true).default_size(330.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_enabled_ui(!running, |ui| self.transmitter_ui(ui));
+            });
+        });
+
+        // ---------------- centre: channels
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.add_enabled_ui(!running, |ui| self.channels_ui(ui));
+        });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(e) = self.engine.take() {
+            e.request_stop();
+            drop(e);
+        }
+    }
+}
+
+impl App {
+    fn transmitter_ui(&mut self, ui: &mut egui::Ui) {
+        let mut ch = false;
+        let t = &mut self.cfg.transmitter;
+        ui.heading("Transmitter");
+        egui::Grid::new("tx").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("UHF channel");
+            let cur = ((t.frequency_mhz - 306.0) / 8.0).round() as i32;
+            let on_raster = t.bandwidth_mhz == 8 && (t.frequency_mhz - (306.0 + 8.0 * cur as f64)).abs() < 1e-6;
+            egui::ComboBox::new("uhf", "")
+                .selected_text(if on_raster { format!("{cur}") } else { "custom".into() })
+                .width(90.0)
+                .show_ui(ui, |ui| {
+                    for c in 21..=69 {
+                        let f = 306.0 + 8.0 * c as f64;
+                        if ui.selectable_label(on_raster && c == cur, format!("{c}  ({f:.0} MHz)")).clicked() {
+                            t.frequency_mhz = f;
+                            t.bandwidth_mhz = 8;
+                            ch = true;
+                        }
+                    }
+                });
+            ui.end_row();
+            ui.label("Frequency");
+            ch |= ui.add(egui::DragValue::new(&mut t.frequency_mhz).range(1.0..=6000.0).speed(0.1).suffix(" MHz").max_decimals(3)).changed();
+            ui.end_row();
+            ui.label("Bandwidth");
+            ui.horizontal(|ui| {
+                for b in [6, 7, 8] {
+                    ch |= ui.selectable_value(&mut t.bandwidth_mhz, b, format!("{b} MHz")).changed();
+                }
+            });
+            ui.end_row();
+            ui.label("Mode");
+            ch |= combo(ui, "mode", &mut t.mode, &MODES);
+            ui.end_row();
+            ui.label("Constellation");
+            ch |= combo(ui, "const", &mut t.constellation, &CONSTS);
+            ui.end_row();
+            ui.label("Code rate");
+            ch |= combo(ui, "rate", &mut t.code_rate, &RATES);
+            ui.end_row();
+            ui.label("Guard interval");
+            ch |= combo(ui, "guard", &mut t.guard, &GUARDS);
+            ui.end_row();
+        });
+        if let Ok(p) = self.cfg.params() {
+            ui.label(RichText::new(format!("Multiplex capacity: {:.3} Mbit/s", p.ts_bitrate() / 1e6)).strong());
+        }
+
+        ui.add_space(10.0);
+        ui.heading("HackRF");
+        let t = &mut self.cfg.transmitter;
+        egui::Grid::new("rf").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("TX gain");
+            ch |= ui.add(egui::Slider::new(&mut t.tx_gain_db, 0..=47).suffix(" dB")).changed();
+            ui.end_row();
+            ui.label("RF amp (+14 dB)");
+            ch |= ui.checkbox(&mut t.amp, "on").changed();
+            ui.end_row();
+            ui.label("Digital level");
+            ch |= ui.add(egui::Slider::new(&mut t.iq_rms, 8.0..=32.0).fixed_decimals(0)).on_hover_text("RMS of I/Q in DAC units. 22 ≈ no clipping.").changed();
+            ui.end_row();
+            ui.label("Oversample");
+            ui.horizontal(|ui| {
+                ch |= ui.selectable_value(&mut t.oversample, 1, "1×").changed();
+                ch |= ui.selectable_value(&mut t.oversample, 2, "2× (cleaner)").changed();
+            });
+            ui.end_row();
+        });
+        if t.amp {
+            ui.colored_label(Color32::from_rgb(230, 160, 40), "Warning: amp on: only with plenty of attenuation, never straight into a tuner.");
+        }
+        if ui.button("Check HackRF").clicked() {
+            self.hackrf_info = Some(match HackRf::open(None) {
+                Ok(h) => (true, h.describe()),
+                Err(e) => (false, format!("{e:#}")),
+            });
+        }
+        if let Some((ok, s)) = &self.hackrf_info {
+            ui.colored_label(if *ok { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED }, s);
+        }
+
+        ui.add_space(10.0);
+        egui::CollapsingHeader::new("Network (channel scan names / IDs)").show(ui, |ui| {
+            let n = &mut self.cfg.network;
+            egui::Grid::new("net").num_columns(2).show(ui, |ui| {
+                ui.label("Network name");
+                ch |= ui.text_edit_singleline(&mut n.network_name).changed();
+                ui.end_row();
+                ui.label("Provider");
+                ch |= ui.text_edit_singleline(&mut n.provider).changed();
+                ui.end_row();
+                ui.label("Network ID");
+                ch |= ui.add(egui::DragValue::new(&mut n.network_id).hexadecimal(4, false, true)).changed();
+                ui.end_row();
+                ui.label("Orig. network ID");
+                ch |= ui.add(egui::DragValue::new(&mut n.original_network_id).hexadecimal(4, false, true)).changed();
+                ui.end_row();
+                ui.label("Transport stream ID");
+                ch |= ui.add(egui::DragValue::new(&mut n.transport_stream_id)).changed();
+                ui.end_row();
+            });
+        });
+        self.dirty |= ch;
+    }
+
+    fn channels_ui(&mut self, ui: &mut egui::Ui) {
+        let mut ch = false;
+        let payload = self.cfg.params().map(|p: Params| p.ts_bitrate()).unwrap_or(0.0);
+        let plan = config::plan_rates(&self.cfg, payload);
+
+        ui.horizontal(|ui| {
+            ui.heading("Channels");
+            if ui.button("+ Add channel").clicked() {
+                let lcn = self.cfg.services.iter().map(|s| s.lcn).max().unwrap_or(0) + 1;
+                let mut s = self.cfg.services.first().cloned().unwrap_or_else(|| Config::starter().services[0].clone());
+                s.name = format!("Channel {lcn}");
+                s.lcn = lcn;
+                s.source = "test".into();
+                s.slides = None;
+                s.audio_source = None;
+                s.service_id = None;
+                s.video_kbps = None;
+                s.kind = Kind::Tv;
+                self.cfg.services.push(s);
+                self.selected = self.cfg.services.len() - 1;
+                ch = true;
+            }
+        });
+
+        // capacity bar
+        match &plan {
+            Ok(pl) => {
+                let used: u32 = pl.iter().map(|p| p.mux_bps).sum();
+                let frac = used as f32 / payload.max(1.0) as f32;
+                ui.add(egui::ProgressBar::new(frac).text(format!("{:.2} of {:.2} Mbit/s used", used as f64 / 1e6, payload / 1e6)));
+            }
+            Err(e) => {
+                ui.colored_label(Color32::LIGHT_RED, format!("{e:#}"));
+            }
+        }
+        ui.add_space(4.0);
+
+        // list
+        let mut action: Option<(usize, i32)> = None; // (index, -1 up, +1 down, 0 delete)
+        egui::ScrollArea::vertical().id_salt("list").max_height(220.0).show(ui, |ui| {
+            egui::Grid::new("svc").striped(true).num_columns(6).spacing([12.0, 4.0]).show(ui, |ui| {
+                ui.strong("LCN");
+                ui.strong("Name");
+                ui.strong("Type");
+                ui.strong("Source");
+                ui.strong("Rate");
+                ui.strong("");
+                ui.end_row();
+                let n = self.cfg.services.len();
+                for (i, s) in self.cfg.services.iter().enumerate() {
+                    ui.label(s.lcn.to_string());
+                    if ui.selectable_label(self.selected == i, &s.name).clicked() {
+                        self.selected = i;
+                    }
+                    ui.label(if s.slides.is_some() { "Radio + slides" } else { kind_name(s.kind) });
+                    let src = if s.source == "test" { "test pattern".to_string() } else { s.source.clone() };
+                    let short: String = if src.chars().count() > 46 { format!("{}…", src.chars().take(45).collect::<String>()) } else { src };
+                    ui.label(short);
+                    let rate = plan.as_ref().ok().and_then(|p| p.get(i)).map(|p| format!("{:.2} Mb/s", p.mux_bps as f64 / 1e6)).unwrap_or_default();
+                    ui.label(rate);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new("Up").small()).clicked() {
+                            action = Some((i, -1));
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("Down").small()).clicked() {
+                            action = Some((i, 1));
+                        }
+                        if ui.add_enabled(n > 1, egui::Button::new("Remove").small()).clicked() {
+                            action = Some((i, 0));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some((i, a)) = action {
+            match a {
+                -1 => {
+                    self.cfg.services.swap(i, i - 1);
+                    self.selected = i - 1;
+                }
+                1 => {
+                    self.cfg.services.swap(i, i + 1);
+                    self.selected = i + 1;
+                }
+                _ => {
+                    self.cfg.services.remove(i);
+                    self.selected = self.selected.min(self.cfg.services.len() - 1);
+                }
+            }
+            ch = true;
+        }
+
+        ui.separator();
+        let base = self.base_dir();
+        if let Some(s) = self.cfg.services.get_mut(self.selected) {
+            ch |= service_editor(ui, s, base);
+        }
+        self.dirty |= ch;
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        let running = self.running();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if running {
+                let b = egui::Button::new(RichText::new("Stop").size(18.0).color(Color32::WHITE)).fill(Color32::from_rgb(170, 40, 40));
+                if ui.add_sized([170.0, 36.0], b).clicked() {
+                    if let Some(e) = &self.engine {
+                        e.request_stop();
+                    }
+                }
+            } else {
+                let b = egui::Button::new(RichText::new("Start transmitting").size(18.0).color(Color32::WHITE)).fill(Color32::from_rgb(30, 130, 60));
+                if ui.add_sized([230.0, 36.0], b).clicked() {
+                    // DVBT_IQ_OUT=file.cs8 writes the HackRF samples to a file instead (testing without a HackRF)
+                    let target = match std::env::var("DVBT_IQ_OUT") {
+                        Ok(f) if !f.is_empty() => Target::IqFile(f),
+                        _ => Target::Hackrf(None),
+                    };
+                    self.start(target, None);
+                }
+                if ui.button("Record 30 s test .ts…").on_hover_text("Builds the multiplex without transmitting. Open the file in VLC to check every channel.").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("MPEG-TS", &["ts"]).set_file_name("test-mux.ts").save_file() {
+                        self.start(Target::TsFile(p.to_string_lossy().to_string()), Some(30.0));
+                    }
+                }
+            }
+            if let Some(e) = &self.engine {
+                let st = e.status.lock().unwrap().clone();
+                ui.separator();
+                if st.running {
+                    ui.label(RichText::new(format!("{}  —  {:.0} s", st.what, st.seconds)).strong());
+                    if st.underruns > 0 {
+                        ui.colored_label(Color32::from_rgb(230, 160, 40), format!("USB underruns: {}", st.underruns));
+                    }
+                    if st.clipped_pct > 0.01 {
+                        ui.colored_label(Color32::from_rgb(230, 160, 40), format!("clipping {:.3}% — lower the digital level", st.clipped_pct));
+                    }
+                } else if let Some(err) = &st.error {
+                    ui.colored_label(Color32::LIGHT_RED, format!("Stopped: {err}"));
+                } else {
+                    ui.label(format!("Finished ({:.0} s)", st.seconds));
+                }
+            } else if let Some((ok, m)) = &self.message {
+                ui.colored_label(if *ok { Color32::GRAY } else { Color32::LIGHT_RED }, m);
+            }
+        });
+        if let Some(e) = &self.engine {
+            let st = e.status.lock().unwrap().clone();
+            if st.running && !st.channels.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for c in &st.channels {
+                        let col = match c.state.as_str() {
+                            "on air" => Color32::LIGHT_GREEN,
+                            "waiting for data" => Color32::LIGHT_RED,
+                            _ => Color32::from_rgb(230, 190, 60),
+                        };
+                        ui.label(RichText::new(&c.name).strong());
+                        ui.colored_label(col, format!("{} ({:.1}s buffer)", c.state, c.buffered_s));
+                        ui.add_space(12.0);
+                    }
+                });
+            }
+        }
+        ui.separator();
+        let lines = dvbt_tx::log::LINES.lock().unwrap().clone();
+        let count = dvbt_tx::log::COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        let stick = count != self.log_seen;
+        self.log_seen = count;
+        egui::ScrollArea::vertical().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+            for l in lines.iter() {
+                let col = if l.starts_with("[error]") || l.contains("rror") {
+                    Color32::LIGHT_RED
+                } else if l.starts_with("[ffmpeg") {
+                    Color32::GRAY
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.label(RichText::new(l).monospace().color(col));
+            }
+            if stick {
+                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+            }
+        });
+    }
+}
+
+fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> bool {
+    let mut ch = false;
+    ui.heading(format!("Channel: {}", s.name));
+    egui::Grid::new("edit").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label("Name");
+        ch |= ui.add(egui::TextEdit::singleline(&mut s.name).desired_width(320.0)).changed();
+        ui.end_row();
+        ui.label("Channel number (LCN)");
+        ch |= ui.add(egui::DragValue::new(&mut s.lcn).range(1..=999)).changed();
+        ui.end_row();
+        ui.label("Type");
+        ui.horizontal(|ui| {
+            for k in [Kind::Tv, Kind::Hd, Kind::Radio] {
+                ch |= ui.selectable_value(&mut s.kind, k, kind_name(k)).changed();
+            }
+        });
+        ui.end_row();
+
+        ui.label("Source");
+        ui.vertical(|ui| {
+            ch |= ui
+                .add(egui::TextEdit::singleline(&mut s.source).desired_width(460.0).hint_text("http://tvheadend:9981/stream/channel/… · https://…m3u8 · rtmp://… · file"))
+                .changed();
+            ui.horizontal(|ui| {
+                if ui.button("Test pattern").clicked() {
+                    s.source = "test".into();
+                    ch = true;
+                }
+                if ui.button("Video/audio file…").clicked() {
+                    let mut d = rfd::FileDialog::new();
+                    if let Some(b) = &base {
+                        d = d.set_directory(b);
+                    }
+                    if let Some(p) = d.pick_file() {
+                        s.source = p.to_string_lossy().to_string();
+                        ch = true;
+                    }
+                }
+                ui.label(RichText::new("TVHeadend: copy a channel's stream link and add ?profile=pass").weak().small());
+            });
+        });
+        ui.end_row();
+
+        if s.kind == Kind::Radio {
+            ui.label("Slideshow folder");
+            ui.horizontal(|ui| {
+                let mut text = s.slides.clone().unwrap_or_default();
+                if ui.add(egui::TextEdit::singleline(&mut text).desired_width(300.0).hint_text("(none: audio only)")).changed() {
+                    s.slides = if text.trim().is_empty() { None } else { Some(text) };
+                    ch = true;
+                }
+                if ui.button("Choose…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        s.slides = Some(p.to_string_lossy().to_string());
+                        ch = true;
+                    }
+                }
+                if s.slides.is_some() && ui.button("Clear").clicked() {
+                    s.slides = None;
+                    ch = true;
+                }
+            });
+            ui.end_row();
+            if s.slides.is_some() {
+                ui.label("Seconds per slide");
+                ch |= ui.add(egui::DragValue::new(&mut s.slide_seconds).range(1..=600)).changed();
+                ui.end_row();
+            }
+        }
+
+        let has_video = s.kind != Kind::Radio || s.slides.is_some();
+        if has_video {
+            ui.label("Video bitrate");
+            ui.horizontal(|ui| {
+                let mut auto = s.video_kbps.is_none();
+                if ui.checkbox(&mut auto, "auto (share spare capacity)").changed() {
+                    s.video_kbps = if auto { None } else { Some(if s.kind == Kind::Hd { 6000 } else { 2500 }) };
+                    ch = true;
+                }
+                if let Some(v) = s.video_kbps.as_mut() {
+                    ch |= ui.add(egui::DragValue::new(v).range(150..=20000).speed(50).suffix(" kbit/s")).changed();
+                }
+            });
+            ui.end_row();
+        }
+        ui.label("Audio bitrate");
+        egui::ComboBox::new("abr", "").selected_text(format!("{} kbit/s", s.audio_kbps)).show_ui(ui, |ui| {
+            for r in [64, 96, 128, 160, 192, 224, 256, 320] {
+                ch |= ui.selectable_value(&mut s.audio_kbps, r, format!("{r} kbit/s")).changed();
+            }
+        });
+        ui.end_row();
+    });
+    egui::CollapsingHeader::new("Advanced").id_salt("adv").show(ui, |ui| {
+        egui::Grid::new("adv_g").num_columns(2).show(ui, |ui| {
+            ui.label("Separate audio source");
+            let mut a = s.audio_source.clone().unwrap_or_default();
+            if ui.add(egui::TextEdit::singleline(&mut a).desired_width(360.0).hint_text("(use the main source's audio)")).changed() {
+                s.audio_source = if a.trim().is_empty() { None } else { Some(a) };
+                ch = true;
+            }
+            ui.end_row();
+            ui.label("Audio track");
+            ch |= ui.add(egui::DragValue::new(&mut s.audio_track).range(0..=15)).changed();
+            ui.end_row();
+            ui.label("Service ID");
+            let mut auto = s.service_id.is_none();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut auto, "auto").changed() {
+                    s.service_id = if auto { None } else { Some(0x100 + s.lcn) };
+                    ch = true;
+                }
+                if let Some(v) = s.service_id.as_mut() {
+                    ch |= ui.add(egui::DragValue::new(v).hexadecimal(4, false, true)).changed();
+                }
+            });
+            ui.end_row();
+        });
+    });
+    ch
+}

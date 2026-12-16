@@ -39,7 +39,7 @@ name = "Radio Slides"
 lcn = 3
 kind = "radio"
 source = "test"
-slides = "examples/slides"
+slides = "slides"
 slide_seconds = 5
 audio_kbps = 128
 

@@ -114,7 +114,7 @@ impl HackRf {
                 }
                 None => {
                     let f: Symbol<extern "C" fn(*mut *mut c_void) -> c_int> = lib.get(b"hackrf_open")?;
-                    check(f(&mut dev), "hackrf_open (is the HackRF plugged in / driver installed?)")?;
+                    check(f(&mut dev), "open")?;
                 }
             }
         }
@@ -146,6 +146,30 @@ impl HackRf {
             self.ctx = Some(ctx);
         }
         Ok(tx)
+    }
+
+    /// Board name and firmware version, for a "Check HackRF" button.
+    pub fn describe(&self) -> String {
+        unsafe {
+            let mut id: u8 = 0xff;
+            let mut ver = [0u8; 64];
+            if let Ok(f) = self.lib.get::<extern "C" fn(*mut c_void, *mut u8) -> c_int>(b"hackrf_board_id_read") {
+                f(self.dev, &mut id);
+            }
+            if let Ok(f) = self.lib.get::<extern "C" fn(*mut c_void, *mut u8, u8) -> c_int>(b"hackrf_version_string_read") {
+                f(self.dev, ver.as_mut_ptr(), 63);
+            }
+            let ver = std::ffi::CStr::from_bytes_until_nul(&ver).map(|c| c.to_string_lossy().to_string()).unwrap_or_default();
+            let board = match id {
+                0 => "Jellybean",
+                1 => "Jawbreaker",
+                2 | 4 => "HackRF One",
+                3 => "rad1o",
+                5 => "HackRF One (r9)",
+                _ => "HackRF",
+            };
+            format!("{board}, firmware {ver}")
+        }
     }
 
     pub fn underruns(&self) -> u64 {
@@ -181,8 +205,27 @@ impl Drop for HackRf {
 }
 
 fn check(rc: c_int, what: &str) -> Result<()> {
-    if rc != 0 {
-        bail!("{what} failed (libhackrf error {rc})");
+    if rc == 0 {
+        return Ok(());
     }
-    Ok(())
+    let name = match rc {
+        -2 => "invalid parameter",
+        -5 => "no HackRF found",
+        -6 => "HackRF is busy (another program is using it?)",
+        -11 => "out of memory",
+        -1000 => "USB error (driver missing or cable/port problem)",
+        -1001 => "thread error",
+        -1002 => "streaming thread error",
+        -1003 => "streaming stopped",
+        -1005 => "libusb too old",
+        _ => "error",
+    };
+    let hint = if (rc == -5 || rc == -1000) && cfg!(windows) {
+        ". Check it shows up in Device Manager; if not, or if hackrf_info can't see it, install the WinUSB driver for \"HackRF One\" with Zadig (zadig.akeo.ie)"
+    } else if rc == -5 {
+        ". Is it plugged in?"
+    } else {
+        ""
+    };
+    bail!("HackRF: {name} ({what}, code {rc}){hint}");
 }
