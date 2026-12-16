@@ -1,0 +1,74 @@
+# dvbt-tx channel line-up. One DVB-T multiplex on one UHF channel.
+
+[transmitter]
+frequency_mhz = 506.0        # UHF channel 25 (8 MHz raster: 306 + 8*ch MHz)
+bandwidth_mhz = 8
+mode = "8k"
+constellation = "64qam"
+code_rate = "2/3"
+guard = "1/32"               # -> 24.13 Mbit/s payload
+tx_gain_db = 10              # HackRF TX VGA 0-47 dB; cabled into a tuner, keep it low
+amp = false                  # +14 dB amp: never needed over coax
+iq_rms = 22.0
+oversample = 1               # 2 = cleaner spectrum, needs ~37 MB/s over USB
+
+[network]
+network_name = "Home DVB-T"
+provider = "Home"
+original_network_id = 0xff01 # private-use range
+network_id = 0xff01
+transport_stream_id = 1
+
+[[service]]
+name = "Test Card"
+lcn = 1
+kind = "tv"
+source = "test"
+video_kbps = 2500
+
+[[service]]
+name = "Test HD"
+lcn = 2
+kind = "hd"
+source = "test"
+video_kbps = 8000
+
+# A radio station with a picture slideshow.
+[[service]]
+name = "Radio Slides"
+lcn = 3
+kind = "radio"
+source = "test"
+slides = "examples/slides"
+slide_seconds = 5
+audio_kbps = 128
+
+# Examples of real feeds (uncomment and edit):
+#
+# From TVHeadend (copy the stream URL from the web UI; add ?profile=pass):
+# [[service]]
+# name = "RTÉ One"
+# lcn = 11
+# kind = "hd"
+# source = "http://user:pass@192.168.1.10:9981/stream/channel/0123456789abcdef?profile=pass"
+# video_kbps = 6000
+#
+# HLS:
+# [[service]]
+# name = "Some HLS channel"
+# lcn = 12
+# source = "https://example.com/live/playlist.m3u8"
+#
+# RTMP:
+# [[service]]
+# name = "My OBS stream"
+# lcn = 13
+# source = "rtmp://192.168.1.20/live/stream"
+#
+# Internet radio with slides:
+# [[service]]
+# name = "Radio X"
+# lcn = 20
+# kind = "radio"
+# source = "https://stream.example.com/radio.mp3"
+# slides = "C:/Users/me/Pictures/radio-slides"

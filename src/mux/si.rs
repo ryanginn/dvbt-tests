@@ -1,0 +1,229 @@
+//! MPEG-TS / DVB SI helpers: CRC32, section packetising, PAT, SDT, NIT, TDT/TOT.
+
+use crate::dvbt::params::Params;
+
+pub const PID_PAT: u16 = 0x0000;
+pub const PID_NIT: u16 = 0x0010;
+pub const PID_SDT: u16 = 0x0011;
+pub const PID_EIT: u16 = 0x0012;
+pub const PID_TDT: u16 = 0x0014;
+pub const PID_NULL: u16 = 0x1fff;
+
+pub fn crc32_mpeg(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in data {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04c1_1db7 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+pub fn null_packet() -> [u8; 188] {
+    let mut p = [0xffu8; 188];
+    p[0] = 0x47;
+    p[1] = 0x1f;
+    p[2] = 0xff;
+    p[3] = 0x10;
+    p
+}
+
+pub fn pid_of(p: &[u8; 188]) -> u16 {
+    (((p[1] & 0x1f) as u16) << 8) | p[2] as u16
+}
+
+/// Splits a section into TS packets for `pid`, advancing the continuity counter.
+pub fn packetize(pid: u16, section: &[u8], cc: &mut u8) -> Vec<[u8; 188]> {
+    let mut out = Vec::new();
+    let mut data = Vec::with_capacity(section.len() + 1);
+    data.push(0u8); // pointer_field
+    data.extend_from_slice(section);
+    let mut first = true;
+    for chunk in data.chunks(184) {
+        let mut p = [0xffu8; 188];
+        p[0] = 0x47;
+        p[1] = ((pid >> 8) as u8 & 0x1f) | if first { 0x40 } else { 0 };
+        p[2] = pid as u8;
+        p[3] = 0x10 | (*cc & 0x0f);
+        *cc = (*cc + 1) & 0x0f;
+        p[4..4 + chunk.len()].copy_from_slice(chunk);
+        out.push(p);
+        first = false;
+    }
+    out
+}
+
+/// Wraps a long-form section body (bytes after section_length) with header + CRC.
+fn long_section(table_id: u8, ext: u16, version: u8, body: &[u8]) -> Vec<u8> {
+    let len = 5 + body.len() + 4;
+    let mut s = vec![
+        table_id,
+        0xb0 | ((len >> 8) as u8 & 0x0f), // section_syntax_indicator=1, '0'/reserved_future_use=1? -> 1011
+        len as u8,
+        (ext >> 8) as u8,
+        ext as u8,
+        0xc1 | ((version & 0x1f) << 1),
+        0,
+        0,
+    ];
+    s.extend_from_slice(body);
+    let crc = crc32_mpeg(&s);
+    s.extend_from_slice(&crc.to_be_bytes());
+    s
+}
+
+fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut d = vec![tag, body.len() as u8];
+    d.extend_from_slice(body);
+    d
+}
+
+/// DVB text: plain ASCII/Latin (prefix 0x15 = UTF-8 if non-ASCII present).
+fn dvb_text(s: &str) -> Vec<u8> {
+    if s.is_ascii() {
+        s.as_bytes().to_vec()
+    } else {
+        let mut v = vec![0x15];
+        v.extend_from_slice(s.as_bytes());
+        v
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServiceInfo {
+    pub service_id: u16,
+    pub pmt_pid: u16,
+    pub service_type: u8,
+    pub name: String,
+    pub provider: String,
+    pub lcn: u16,
+}
+
+pub struct MuxInfo {
+    pub tsid: u16,
+    pub onid: u16,
+    pub network_id: u16,
+    pub network_name: String,
+    pub frequency_hz: u64,
+    pub services: Vec<ServiceInfo>,
+    pub params: Params,
+}
+
+pub fn pat(m: &MuxInfo) -> Vec<u8> {
+    let mut b = vec![0, 0, 0xe0 | (PID_NIT >> 8) as u8, PID_NIT as u8];
+    for s in &m.services {
+        b.extend_from_slice(&s.service_id.to_be_bytes());
+        b.push(0xe0 | (s.pmt_pid >> 8) as u8);
+        b.push(s.pmt_pid as u8);
+    }
+    let mut s = long_section(0x00, m.tsid, 0, &b);
+    s[1] = (s[1] & 0x0f) | 0xb0;
+    s
+}
+
+pub fn sdt(m: &MuxInfo) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&m.onid.to_be_bytes());
+    b.push(0xff);
+    for s in &m.services {
+        let mut sd = vec![s.service_type];
+        let prov = dvb_text(&s.provider);
+        let name = dvb_text(&s.name);
+        sd.push(prov.len() as u8);
+        sd.extend_from_slice(&prov);
+        sd.push(name.len() as u8);
+        sd.extend_from_slice(&name);
+        let desc = descriptor(0x48, &sd);
+        b.extend_from_slice(&s.service_id.to_be_bytes());
+        b.push(0xfc); // no EIT flags (yet)
+        let running_free_ca = (4u16 << 13) | (desc.len() as u16 & 0x0fff);
+        b.extend_from_slice(&running_free_ca.to_be_bytes());
+        b.extend_from_slice(&desc);
+    }
+    long_section(0x42, m.tsid, 0, &b).into_iter().enumerate().map(|(i, x)| if i == 1 { (x & 0x0f) | 0xf0 } else { x }).collect()
+}
+
+pub fn nit(m: &MuxInfo) -> Vec<u8> {
+    let p = &m.params;
+    let mut b = Vec::new();
+    let nd = descriptor(0x40, &dvb_text(&m.network_name));
+    b.extend_from_slice(&(0xf000u16 | nd.len() as u16).to_be_bytes());
+    b.extend_from_slice(&nd);
+    // transport stream loop
+    let mut td = Vec::new();
+    // service_list_descriptor
+    let mut sl = Vec::new();
+    for s in &m.services {
+        sl.extend_from_slice(&s.service_id.to_be_bytes());
+        sl.push(s.service_type);
+    }
+    td.extend(descriptor(0x41, &sl));
+    // terrestrial_delivery_system_descriptor
+    let mut t = Vec::new();
+    t.extend_from_slice(&((m.frequency_hz / 10) as u32).to_be_bytes());
+    let bw = match p.bandwidth.mhz() {
+        8 => 0,
+        7 => 1,
+        _ => 2,
+    };
+    t.push((bw << 5) | 0b1_1_1_11); // priority HP, no time slicing, no MPE-FEC, reserved
+    t.push((p.constellation.tps() << 6) | (0 << 3) | p.code_rate.tps());
+    let tm = if p.mode == crate::dvbt::params::Mode::K8 { 1 } else { 0 };
+    t.push((0 << 5) | (p.guard.tps() << 3) | (tm << 1));
+    t.extend_from_slice(&[0xff; 4]);
+    td.extend(descriptor(0x5a, &t));
+    // private_data_specifier (EACEM) + logical_channel_descriptor (0x83)
+    td.extend(descriptor(0x5f, &0x0000_0028u32.to_be_bytes()));
+    let mut lcn = Vec::new();
+    for s in &m.services {
+        lcn.extend_from_slice(&s.service_id.to_be_bytes());
+        lcn.extend_from_slice(&(0xfc00u16 | (s.lcn & 0x03ff)).to_be_bytes());
+    }
+    td.extend(descriptor(0x83, &lcn));
+
+    let mut ts = Vec::new();
+    ts.extend_from_slice(&m.tsid.to_be_bytes());
+    ts.extend_from_slice(&m.onid.to_be_bytes());
+    ts.extend_from_slice(&(0xf000u16 | td.len() as u16).to_be_bytes());
+    ts.extend_from_slice(&td);
+    b.extend_from_slice(&(0xf000u16 | ts.len() as u16).to_be_bytes());
+    b.extend_from_slice(&ts);
+    long_section(0x40, m.network_id, 0, &b).into_iter().enumerate().map(|(i, x)| if i == 1 { (x & 0x0f) | 0xf0 } else { x }).collect()
+}
+
+fn bcd(x: u32) -> u8 {
+    (((x / 10) << 4) | (x % 10)) as u8
+}
+
+/// MJD + BCD UTC time (5 bytes).
+pub fn dvb_time(unix: u64) -> [u8; 5] {
+    let days = unix / 86400;
+    let secs = unix % 86400;
+    let mjd = (40587 + days) as u16;
+    let [a, b] = mjd.to_be_bytes();
+    [a, b, bcd((secs / 3600) as u32), bcd(((secs / 60) % 60) as u32), bcd((secs % 60) as u32)]
+}
+
+pub fn tdt(unix: u64) -> Vec<u8> {
+    let mut s = vec![0x70, 0x70, 0x05];
+    s.extend_from_slice(&dvb_time(unix));
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn crc_known() {
+        // CRC of a section including its CRC is 0
+        let s = long_section(0x00, 1, 0, &[0, 1, 0xe1, 0x00]);
+        assert_eq!(crc32_mpeg(&s), 0);
+    }
+    #[test]
+    fn mjd() {
+        // 1993-10-13 12:45:00 -> MJD 0xC079, 0x124500 (EN 300 468 example)
+        let t = dvb_time(750_516_300);
+        assert_eq!(t, [0xc0, 0x79, 0x12, 0x45, 0x00]);
+    }
+}
