@@ -839,6 +839,40 @@ fn service_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> 
                 }
             });
             ui.end_row();
+            ui.label("Audio tracks");
+            ch |= ui
+                .checkbox(&mut s.all_audio, "all of the source's (other languages, audio description)")
+                .on_hover_text("The TV's audio menu lists them. Each extra track needs its own bitrate: allow for it in the video bitrate if the source has several.")
+                .changed();
+            ui.end_row();
+            if s.source != "test" && s.slides.is_none() {
+                ui.label("Subtitles");
+                let mut on = s.subtitles_on();
+                if ui
+                    .checkbox(&mut on, "pass the source's subtitles through")
+                    .on_hover_text("DVB subtitles and teletext subtitles, with their languages: the TV's subtitle button shows them. If this channel also has its own teletext folder, the TV may see two teletext services.")
+                    .changed()
+                {
+                    s.subtitles = Some(on);
+                    ch = true;
+                }
+                ui.end_row();
+                ui.label("Programme guide");
+                let mut on = s.epg_on();
+                let live = s.live_ts_source();
+                ui.add_enabled_ui(live, |ui| {
+                    if ui
+                        .checkbox(&mut on, "pass the source's EPG through (now/next and schedule)")
+                        .on_hover_text("dvbt-tx fetches the stream itself and copies the guide of the source's channel. Works with live TS links such as TVHeadend's (?profile=pass keeps the guide in the stream).")
+                        .on_disabled_hover_text("Needs a live transport stream over http(s), e.g. a TVHeadend channel link (not HLS or a file)")
+                        .changed()
+                    {
+                        s.epg = Some(on);
+                        ch = true;
+                    }
+                });
+                ui.end_row();
+            }
         });
     });
     egui::CollapsingHeader::new("Interactive pages (MHEG-5)").id_salt("mheg").show(ui, |ui| {

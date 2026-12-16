@@ -116,6 +116,8 @@ pub struct InputOpts {
     pub teletext: Option<(std::path::PathBuf, u16, String)>,
     /// source arrives in bursts (HLS segments): buffer more before starting and allow a deeper queue
     pub bursty: bool,
+    /// the source's guide is passed through
+    pub epg: bool,
 }
 
 /// Teletext packets per second per channel (3 lines each: 150 lines/s, ~75 kbit/s).
@@ -139,6 +141,8 @@ pub struct Remux {
     prebuffer: f64,
     pub stats_nulls: u64,
     pub log: bool,
+    /// guide pass-through
+    eit: Option<super::epg::EitOut>,
 }
 
 impl Remux {
@@ -147,9 +151,15 @@ impl Remux {
             SiItem { period: 0.1, next: 0.0, pid: si::PID_PAT, cc: 0, kind: 0 },
             SiItem { period: 0.5, next: 0.01, pid: si::PID_SDT, cc: 0, kind: 1 },
             SiItem { period: 0.5, next: 0.02, pid: si::PID_NIT, cc: 0, kind: 2 },
+            // TDT and TOT share PID 0x14 (and so its continuity counter)
             SiItem { period: 5.0, next: 0.03, pid: si::PID_TDT, cc: 0, kind: 3 },
         ];
-        Remux { info, inputs: Vec::new(), si, pending: VecDeque::new(), rate, n: 0, prebuffer: 0.8, stats_nulls: 0, log: true }
+        Remux { info, inputs: Vec::new(), si, pending: VecDeque::new(), rate, n: 0, prebuffer: 0.8, stats_nulls: 0, log: true, eit: None }
+    }
+
+    /// Sends the guide from `store` for channels with pass-through EPG.
+    pub fn set_epg(&mut self, store: super::epg::EpgStore) {
+        self.eit = Some(super::epg::EitOut::new(store));
     }
 
     pub fn add_input(&mut self, sid: u16, name: &str, q: SharedQueue, rate_bps: f64, opts: InputOpts) {
@@ -244,7 +254,15 @@ impl Remux {
             2 => si::nit(&self.info),
             _ => {
                 let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                si::tdt(now)
+                let pid = self.si[i].pid;
+                let pk = si::packetize(pid, &si::tdt(now), &mut self.si[i].cc);
+                self.pending.extend(pk);
+                // the local time offset, so guide times show in Irish/UK time
+                if let Some(c) = si::tot_country(self.info.onid) {
+                    let pk = si::packetize(pid, &si::tot(now, c), &mut self.si[i].cc);
+                    self.pending.extend(pk);
+                }
+                return;
             }
         };
         let pid = self.si[i].pid;
@@ -262,6 +280,13 @@ impl Remux {
                 self.si[i].next = t + self.si[i].period;
                 self.make_si(i);
             }
+        }
+        // the guide of channels that pass it through
+        if let Some(eit) = self.eit.as_mut() {
+            let sids: Vec<u16> = self.inputs.iter().filter(|i| i.opts.epg && i.anchor.is_some()).map(|i| i.sid).collect();
+            eit.rate = sids.len() as f64 * super::epg::EPG_KBPS * 1000.0 * 0.8;
+            let pk = eit.due(t, &sids, self.info.tsid, self.info.onid);
+            self.pending.extend(pk);
         }
         // teletext for channels that are on air, timed from the channel's own clock
         for inp in self.inputs.iter_mut() {

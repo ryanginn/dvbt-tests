@@ -188,6 +188,17 @@ pub struct Service {
     /// keyframe interval in frames (default: 2 s for H.264, 12 for MPEG-2)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gop: Option<u32>,
+    /// pass the source's programme guide (EIT) through. Default: on for live transport
+    /// streams over HTTP (e.g. TVHeadend) with the video passed through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epg: Option<bool>,
+    /// pass the source's DVB subtitles (and teletext) through. Default as for `epg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitles: Option<bool>,
+    /// send every audio track of the source (other languages, audio description), not just
+    /// `audio_track`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_audio: bool,
 }
 
 pub const RESOLUTIONS: [&str; 6] = ["720x576", "544x576", "1024x576", "1280x720", "1440x1080", "1920x1080"];
@@ -216,6 +227,23 @@ impl Service {
             Some("copy") => "copy",
             _ => "mp2",
         }
+    }
+    /// The source is a live transport stream over HTTP (not HLS), such as a TVHeadend link.
+    pub fn live_ts_source(&self) -> bool {
+        let s = self.source.trim().to_ascii_lowercase();
+        (s.starts_with("http://") || s.starts_with("https://")) && !s.contains(".m3u8") && !s.contains("/hls") && self.slides.is_none()
+    }
+    /// The guide is passed through (needs a live TS source over HTTP).
+    pub fn epg_on(&self) -> bool {
+        self.live_ts_source() && self.epg.unwrap_or(self.video_copy())
+    }
+    /// Subtitles are passed through.
+    pub fn subtitles_on(&self) -> bool {
+        self.source != "test" && self.slides.is_none() && self.subtitles.unwrap_or(self.video_copy() && self.live_ts_source())
+    }
+    /// Bitrate (kbit/s) set aside for extra audio tracks and subtitles.
+    pub fn extra_kbps(&self) -> u32 {
+        (if self.all_audio { self.audio_kbps.max(128) } else { 0 }) + if self.subtitles_on() { 40 } else { 0 }
     }
     /// Video is passed through without re-encoding.
     pub fn video_copy(&self) -> bool {
@@ -327,6 +355,8 @@ pub struct Planned {
     pub bursty: bool,
     /// MHEG-5 app and the folder its picture paths are relative to
     pub mheg: Option<(super::mheg::MhegApp, Option<std::path::PathBuf>)>,
+    /// guide pass-through: dvbt-tx fetches this URL itself, reads its EIT and feeds ffmpeg
+    pub epg_url: Option<String>,
 }
 
 fn is_local(src: &str) -> bool {
@@ -357,7 +387,8 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
     let fixed: f64 = cfg
         .services
         .iter()
-        .map(|s| s.video_kbps.unwrap_or(0) as f64 + s.audio_kbps as f64 + if has_teletext(s) { TELETEXT_KBPS / 1.10 } else { 0.0 }
+        .map(|s| s.video_kbps.unwrap_or(0) as f64 + (s.audio_kbps + s.extra_kbps()) as f64 + if has_teletext(s) { TELETEXT_KBPS / 1.10 } else { 0.0 }
+                + if s.epg_on() { super::epg::EPG_KBPS / 1.10 } else { 0.0 }
                 + s.mheg.as_ref().map(|m| m.kbps() / 1.10).unwrap_or(0.0))
         .sum::<f64>()
         * 1000.0;
@@ -391,10 +422,11 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
         } else {
             0
         };
-        let ak = s.audio_kbps;
+        let ak = s.audio_kbps + s.extra_kbps();
         let mux_bps = (((vk + ak) as f64 * 1000.0 * overhead + per_service_fixed) / 1000.0).ceil() as u32 * 1000;
         total += mux_bps as f64
             + if has_teletext(s) { TELETEXT_KBPS * 1000.0 } else { 0.0 }
+            + if s.epg_on() { super::epg::EPG_KBPS * 1000.0 } else { 0.0 }
             + s.mheg.as_ref().map(|m| m.kbps() * 1000.0).unwrap_or(0.0);
         let service_id = service_id_for(s, i);
         // PIDs follow the service id, so adding/removing/reordering channels never moves a running one
@@ -462,6 +494,14 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             push(&mut a, &["-re", "-f", "lavfi", "-i", &format!("testsrc2=size={w}x{h}:rate={fps}")]);
             push(&mut a, &["-re", "-f", "lavfi", "-i", &sine]);
             audio_input = 1;
+        } else if s.epg_on() {
+            // dvbt-tx fetches the stream and reads its guide on the way to ffmpeg
+            a.extend(s.input_args.iter().cloned());
+            push(&mut a, &["-fflags", "+genpts+discardcorrupt", "-f", "mpegts", "-i", "pipe:0"]);
+            if let Some(asrc) = &s.audio_source {
+                add_input(&mut a, s, asrc);
+                audio_input = 1;
+            }
         } else {
             add_input(&mut a, s, &s.source);
             if let Some(asrc) = &s.audio_source {
@@ -523,7 +563,15 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             }
             push(&mut a, &["-aspect", if aw == 4 { "4:3" } else { "16:9" }]);
         }
-        push(&mut a, &["-map", &format!("{audio_input}:a:{}", s.audio_track)]);
+        if s.all_audio {
+            push(&mut a, &["-map", &format!("{audio_input}:a")]);
+        } else {
+            push(&mut a, &["-map", &format!("{audio_input}:a:{}", s.audio_track)]);
+        }
+        if s.subtitles_on() {
+            // DVB subtitles and teletext, with their languages (ffmpeg writes the descriptors)
+            push(&mut a, &["-map", "0:s?", "-c:s", "copy"]);
+        }
         if s.audio_codec_name() == "copy" {
             push(&mut a, &["-c:a", "copy"]);
         } else {
@@ -551,6 +599,7 @@ fn plan_inner(cfg: &Config, payload_bps: f64, base_dir: Option<&Path>, build_arg
             ffmpeg_args: if build_args { a } else { Vec::new() },
             copy,
             hd,
+            epg_url: s.epg_on().then(|| s.source.trim().to_string()),
             mheg: s.mheg.clone().filter(|m| !m.pages.is_empty()).map(|m| (m, base_dir.map(|b| b.to_path_buf()))),
             bursty: [Some(s.source.as_str()), s.audio_source.as_deref()].iter().flatten().any(|u| {
                 let u = u.to_ascii_lowercase();

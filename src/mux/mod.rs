@@ -4,6 +4,7 @@ pub mod teletext;
 pub mod mheg;
 pub mod carousel;
 pub mod news;
+pub mod epg;
 pub mod si;
 
 use anyhow::{Context, Result};
@@ -146,7 +147,7 @@ struct Runner {
 }
 
 impl Runner {
-    fn spawn(p: Planned, ffmpeg: String, q: SharedQueue) -> Runner {
+    fn spawn(p: Planned, ffmpeg: String, q: SharedQueue, epg_store: epg::EpgStore) -> Runner {
         let stop = Arc::new(AtomicBool::new(false));
         let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let (stop2, child2, p2) = (stop.clone(), child.clone(), p.clone());
@@ -156,13 +157,25 @@ impl Runner {
             while !stop2.load(Ordering::Relaxed) {
                 let spawned = no_window(&mut Command::new(&ffmpeg))
                     .args(&p.ffmpeg_args)
-                    .stdin(Stdio::null())
+                    .stdin(if p.epg_url.is_some() { Stdio::piped() } else { Stdio::null() })
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn();
                 match spawned {
                     Ok(mut c) => {
                         let out = c.stdout.take().unwrap();
+                        // guide pass-through: we fetch the source and feed ffmpeg's stdin
+                        if let (Some(url), Some(stdin)) = (p.epg_url.clone(), c.stdin.take()) {
+                            let (name, sid, store, stop) = (p.name.clone(), p.service_id, epg_store.clone(), stop2.clone());
+                            std::thread::spawn(move || {
+                                let mut reader = epg::EitReader::new(&name, sid, store);
+                                if let Err(e) = epg::tee(&url, stdin, &mut reader, &stop) {
+                                    if !stop.load(Ordering::Relaxed) {
+                                        crate::logln!("[mux] {name}: source: {e:#}");
+                                    }
+                                }
+                            });
+                        }
                         if let Some(err) = c.stderr.take() {
                             let name = p.name.clone();
                             std::thread::spawn(move || {
@@ -255,6 +268,7 @@ fn mux_info(cfg: &Config, planned: &[Planned], version: u8) -> Result<si::MuxInf
                 provider: p.provider.clone().unwrap_or_else(|| cfg.network.provider.clone()),
                 lcn: p.lcn,
                 visible: p.visible,
+                eit: p.epg_url.is_some(),
             })
             .collect(),
         params: cfg.params()?,
@@ -272,13 +286,17 @@ pub struct Mux {
     oc_versions: std::collections::HashMap<u16, u8>,
     /// per channel: tells its carousel worker to stop
     oc_workers: std::collections::HashMap<u16, Arc<AtomicBool>>,
+    /// guides read from the channels' sources
+    epg: epg::EpgStore,
 }
 
 impl Mux {
     pub fn start(cfg: &Config, planned: &[Planned], ffmpeg: &str) -> Result<Mux> {
         let params = cfg.params()?;
-        let remux = Remux::new(mux_info(cfg, planned, 0)?, params.ts_bitrate());
-        let mut m = Mux { remux, runners: Vec::new(), ffmpeg: ffmpeg.to_string(), oc_versions: Default::default(), oc_workers: Default::default() };
+        let mut remux = Remux::new(mux_info(cfg, planned, 0)?, params.ts_bitrate());
+        let epg = epg::EpgStore::default();
+        remux.set_epg(epg.clone());
+        let mut m = Mux { remux, runners: Vec::new(), ffmpeg: ffmpeg.to_string(), oc_versions: Default::default(), oc_workers: Default::default(), epg };
         for p in planned {
             m.add(p.clone());
         }
@@ -287,10 +305,13 @@ impl Mux {
 
     fn add(&mut self, p: Planned) {
         let q: SharedQueue = Arc::new(Mutex::new(InputQueue::default()));
-        let opts = remux::InputOpts { pmt_pid: p.pmt_pid, snoop_type: p.copy.then_some(p.hd), teletext: p.teletext.clone(), bursty: p.bursty };
+        let opts = remux::InputOpts { pmt_pid: p.pmt_pid, snoop_type: p.copy.then_some(p.hd), teletext: p.teletext.clone(), bursty: p.bursty, epg: p.epg_url.is_some() };
         self.remux.add_input(p.service_id, &p.name, q.clone(), p.mux_bps as f64, opts);
         self.update_carousel(&p);
-        self.runners.push(Runner::spawn(p, self.ffmpeg.clone(), q));
+        if p.epg_url.is_none() {
+            self.epg.lock().unwrap().remove(&p.service_id);
+        }
+        self.runners.push(Runner::spawn(p, self.ffmpeg.clone(), q, self.epg.clone()));
     }
 
     /// (Re)builds a channel's MHEG carousel in the background (fetching pictures can take a

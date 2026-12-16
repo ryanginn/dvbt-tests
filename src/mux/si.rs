@@ -101,6 +101,8 @@ pub struct ServiceInfo {
     pub provider: String,
     pub lcn: u16,
     pub visible: bool,
+    /// guide (EIT schedule and present/following) is sent for this service
+    pub eit: bool,
 }
 
 pub struct MuxInfo {
@@ -141,7 +143,7 @@ pub fn sdt(m: &MuxInfo) -> Vec<u8> {
         sd.extend_from_slice(&name);
         let desc = descriptor(0x48, &sd);
         b.extend_from_slice(&s.service_id.to_be_bytes());
-        b.push(0xfc); // no EIT flags (yet)
+        b.push(if s.eit { 0xff } else { 0xfc }); // EIT_schedule_flag, EIT_present_following_flag
         let running_free_ca = (4u16 << 13) | (desc.len() as u16 & 0x0fff);
         b.extend_from_slice(&running_free_ca.to_be_bytes());
         b.extend_from_slice(&desc);
@@ -219,6 +221,63 @@ pub fn tdt(unix: u64) -> Vec<u8> {
     s
 }
 
+/// Unix time of 01:00 UTC on the last Sunday of `month` (EU summer time changes).
+fn last_sunday_1am(year: i64, month: u32) -> u64 {
+    // days since 1970-01-01 of the last day of the month (Howard Hinnant's days_from_civil)
+    let days_from_civil = |y: i64, m: u32, d: u32| -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = (m as i64 + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146097 + doe - 719468
+    };
+    let last = days_from_civil(year, month, 31); // March and October have 31 days
+    let weekday = (last + 4).rem_euclid(7); // 0 = Sunday
+    ((last - weekday) * 86400 + 3600) as u64
+}
+
+/// Country for the local time of a network, from its original_network_id (Ireland, UK).
+/// Both use GMT in winter and GMT+1 in summer.
+pub fn tot_country(onid: u16) -> Option<&'static [u8; 3]> {
+    match onid {
+        0x2174 => Some(b"IRL"),
+        0x233a => Some(b"GBR"),
+        _ => None,
+    }
+}
+
+/// Time Offset Table: UTC now plus the local time offset (GMT/IST/BST) and the next change.
+pub fn tot(unix: u64, country: &[u8; 3]) -> Vec<u8> {
+    let year = 1970 + (unix as f64 / 31_556_952.0) as i64;
+    let mut changes: Vec<u64> = (year - 1..=year + 1).flat_map(|y| [last_sunday_1am(y, 3), last_sunday_1am(y, 10)]).collect();
+    changes.sort();
+    let next = *changes.iter().find(|&&c| c > unix).unwrap_or(&unix);
+    let summer = |t: u64| {
+        let y = 1970 + (t as f64 / 31_556_952.0) as i64;
+        // check the year from the change dates around t
+        (y - 1..=y + 1).any(|y| t >= last_sunday_1am(y, 3) && t < last_sunday_1am(y, 10))
+    };
+    let off = |s: bool| if s { [0x01, 0x00] } else { [0x00, 0x00] };
+    let mut d = country.to_vec();
+    d.push(0x02); // region 0, reserved, polarity + (east of Greenwich)
+    d.extend_from_slice(&off(summer(unix)));
+    d.extend_from_slice(&dvb_time(next));
+    d.extend_from_slice(&off(summer(next)));
+    let desc = descriptor(0x58, &d);
+    let mut s = vec![0x73, 0x70, 0];
+    s.extend_from_slice(&dvb_time(unix));
+    s.extend_from_slice(&(0xf000u16 | desc.len() as u16).to_be_bytes());
+    s.extend_from_slice(&desc);
+    let len = s.len() - 3 + 4;
+    s[1] = 0x70 | (len >> 8) as u8;
+    s[2] = len as u8;
+    let crc = crc32_mpeg(&s);
+    s.extend_from_slice(&crc.to_be_bytes());
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,7 +296,7 @@ mod tests {
             network_id: 0xff01,
             network_name: "Net".into(),
             frequency_hz: 506_000_000,
-            services: vec![ServiceInfo { service_id: 0x101, pmt_pid: 0x1000, service_type: 0x16, name: "Café TV".into(), provider: "P".into(), lcn: 1, visible: true }],
+            services: vec![ServiceInfo { service_id: 0x101, pmt_pid: 0x1000, service_type: 0x16, name: "Café TV".into(), provider: "P".into(), lcn: 1, visible: true, eit: true }],
             lcn_pds: Some(0x28),
             params: Params::default(),
             version: 3,
@@ -254,5 +313,20 @@ mod tests {
         // 1993-10-13 12:45:00 -> MJD 0xC079, 0x124500 (EN 300 468 example)
         let t = dvb_time(750_516_300);
         assert_eq!(t, [0xc0, 0x79, 0x12, 0x45, 0x00]);
+    }
+
+    #[test]
+    fn tot_summer_time() {
+        // 2026-03-29 01:00 UTC: clocks go forward; 2026-10-25 01:00 UTC: back
+        assert_eq!(last_sunday_1am(2026, 3), 1774746000);
+        assert_eq!(last_sunday_1am(2026, 10), 1792890000);
+        let winter = tot(1765900000, b"IRL"); // Dec 2025
+        assert_eq!(crc32_mpeg(&winter), 0);
+        assert_eq!(&winter[12..15], b"IRL");
+        assert_eq!(&winter[16..18], &[0, 0]); // GMT now
+        assert_eq!(&winter[23..25], &[1, 0]); // IST after the change
+        let summer = tot(1780000000, b"IRL"); // May 2026
+        assert_eq!(&summer[16..18], &[1, 0]);
+        assert_eq!(&summer[18..23], &dvb_time(1792890000));
     }
 }
