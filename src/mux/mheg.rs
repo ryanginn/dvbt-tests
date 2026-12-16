@@ -46,6 +46,16 @@ pub struct MhegPage {
     /// picture file (png/jpg; converted and shrunk to fit if needed)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// picture position (top-left, in the 720x576 screen); unset = automatic layout
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_y: Option<i32>,
+    /// picture size: it is scaled to fit this box, keeping its shape; unset = automatic
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_w: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_h: Option<u32>,
     /// "#rrggbb" or "transparent" (video shows through)
     #[serde(default = "d_bg")]
     pub background: String,
@@ -76,6 +86,10 @@ impl Default for MhegPage {
             title: "Welcome".into(),
             text: "This page is broadcast as an MHEG-5 application.".into(),
             image: None,
+            image_x: None,
+            image_y: None,
+            image_w: None,
+            image_h: None,
             background: d_bg(),
             title_colour: d_title_colour(),
             text_colour: d_text_colour(),
@@ -371,14 +385,72 @@ fn png_size(d: &[u8]) -> Option<(u32, u32)> {
     Some((u32::from_be_bytes(d[16..20].try_into().ok()?), u32::from_be_bytes(d[20..24].try_into().ok()?)))
 }
 
-/// Loads an image as a PNG no larger than max_w x max_h, converting/shrinking with ffmpeg if needed.
-fn load_png(path: &Path, max_w: u32, max_h: u32, ffmpeg: &str) -> Result<(Vec<u8>, u32, u32)> {
+// ---------------------------------------------------------------- page layout
+// Shared by the builder and the GUI preview, so the preview matches what is sent.
+
+/// Top of the area below the title.
+pub fn content_top(p: &MhegPage) -> i64 {
+    if p.title.trim().is_empty() { 46 } else { 102 }
+}
+
+/// True when the page shows only a picture (it then fills the screen).
+pub fn picture_alone(p: &MhegPage) -> bool {
+    p.title.trim().is_empty() && p.text.trim().is_empty()
+}
+
+/// The box the picture is scaled into, and whether it may be enlarged to fill it.
+pub fn picture_box(p: &MhegPage) -> ((u32, u32), bool) {
+    if p.image_w.is_some() || p.image_h.is_some() {
+        let w = p.image_w.unwrap_or(720).clamp(8, 720);
+        let h = p.image_h.unwrap_or(576).clamp(8, 576);
+        return ((w, h), true);
+    }
+    let top = content_top(p) as u32;
+    let b = if picture_alone(p) {
+        (720, 576)
+    } else if p.text.trim().is_empty() {
+        (600, (576 - 40 - top - 60).max(64))
+    } else {
+        (600, 300)
+    };
+    (b, false)
+}
+
+/// Size of a `src` picture scaled to fit `bx`, keeping its shape.
+pub fn fit(src: (u32, u32), bx: (u32, u32), enlarge: bool) -> (u32, u32) {
+    let (sw, sh) = (src.0.max(1) as f64, src.1.max(1) as f64);
+    let mut k = (bx.0 as f64 / sw).min(bx.1 as f64 / sh);
+    if !enlarge {
+        k = k.min(1.0);
+    }
+    (((sw * k).round() as u32).clamp(1, bx.0.max(1)), ((sh * k).round() as u32).clamp(1, bx.1.max(1)))
+}
+
+/// Top-left of a w x h picture on the page.
+pub fn picture_pos(p: &MhegPage, w: u32, h: u32) -> (i64, i64) {
+    let x = p.image_x.map(|v| v as i64).unwrap_or((720 - w as i64) / 2 / 2 * 2);
+    let y = p.image_y.map(|v| v as i64).unwrap_or(if picture_alone(p) { (576 - h as i64) / 2 / 2 * 2 } else { content_top(p) });
+    (x, y)
+}
+
+/// Where the body text starts: under the picture when the layout is automatic.
+pub fn text_top(p: &MhegPage, picture: Option<(i64, u32)>) -> i64 {
+    match picture {
+        Some((y, h)) if p.image_y.is_none() => y + h as i64 + 12,
+        _ => content_top(p),
+    }
+}
+
+/// Loads an image as a PNG that fits `bx` (enlarged to fill it if `enlarge`), converting
+/// with ffmpeg if needed.
+fn load_png(path: &Path, bx: (u32, u32), enlarge: bool, ffmpeg: &str) -> Result<(Vec<u8>, u32, u32)> {
     let d = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if let Some((w, h)) = png_size(&d) {
-        if w <= max_w && h <= max_h {
+        if fit((w, h), bx, enlarge) == (w, h) {
             return Ok((d, w, h));
         }
     }
+    let (max_w, max_h) = bx;
     let out = std::env::temp_dir().join(format!("dvbt-tx-mheg-{}.png", std::process::id()));
     let st = super::no_window(&mut std::process::Command::new(ffmpeg))
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -387,7 +459,11 @@ fn load_png(path: &Path, max_w: u32, max_h: u32, ffmpeg: &str) -> Result<(Vec<u8
             "-frames:v",
             "1",
             "-vf",
-            &format!("scale='min({max_w},iw)':'min({max_h},ih)':force_original_aspect_ratio=decrease,format=rgb24"),
+            &if enlarge {
+                format!("scale={max_w}:{max_h}:force_original_aspect_ratio=decrease,format=rgb24")
+            } else {
+                format!("scale='min({max_w},iw)':'min({max_h},ih)':force_original_aspect_ratio=decrease,format=rgb24")
+            },
         ])
         .arg(&out)
         // The Windows GUI build has no console, so stdio cannot be inherited
@@ -473,28 +549,26 @@ pub fn build(app: &MhegApp, base: Option<&Path>, ffmpeg: &str, video: bool) -> R
         let tc = parse_colour(&p.title_colour)?;
         let bc = parse_colour(&p.text_colour)?;
         let (left, width) = (60i64, 600i64);
-        let mut y = 46i64;
         if !p.title.trim().is_empty() {
-            items.push(text(next_id(), left, y, width, 46, &p.title, &TextStyle { font: "plain.36.42.0", colour: tc, centre: false }));
-            y += 56;
+            items.push(text(next_id(), left, 46, width, 46, &p.title, &TextStyle { font: "plain.36.42.0", colour: tc, centre: false }));
         }
+        let mut pic = None;
         if let Some(img) = p.image.as_deref().filter(|s| !s.trim().is_empty()) {
             let path = match base {
                 Some(b) if Path::new(img).is_relative() => b.join(img),
                 _ => Path::new(img).to_path_buf(),
             };
-            // a picture alone on a page fills the screen (radio slideshows); otherwise it sits
-            // between the title and the text
-            let alone = p.title.trim().is_empty() && p.text.trim().is_empty();
-            let (max_w, max_h) = if alone { (720, 576) } else if p.text.trim().is_empty() { (600, 576 - 40 - y as u32 - 60) } else { (600, 300) };
-            let (png, w, h) = load_png(&path, max_w, max_h.max(64), ffmpeg)?;
+            // unless placed by hand, a picture alone on a page fills the screen (radio
+            // slideshows); otherwise it sits between the title and the text
+            let (bx, enlarge) = picture_box(p);
+            let (png, w, h) = load_png(&path, bx, enlarge, ffmpeg)?;
             let name = format!("i{}.png", i + 1);
-            let x = (720 - w as i64) / 2 / 2 * 2;
-            let iy = if alone { (576 - h as i64) / 2 / 2 * 2 } else { y };
+            let (x, iy) = picture_pos(p, w, h);
             items.push(bitmap(next_id(), x, iy, w as i64, h as i64, &format!("~/{name}")));
             files.push((name, png));
-            y = iy + h as i64 + 12;
+            pic = Some((iy, h));
         }
+        let y = text_top(p, pic);
         if !p.text.trim().is_empty() {
             let h = (576 - 90 - y).max(28);
             items.push(text(next_id(), left, y, width, h, &p.text, &TextStyle { font: "plain.24.28.0", colour: bc, centre: false }));

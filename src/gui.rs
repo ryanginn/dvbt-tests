@@ -1020,6 +1020,46 @@ fn mheg_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> boo
                     }
                 });
                 ui.end_row();
+                if let Some((ax, ay, aw, ah, _)) = picture_layout(ui.ctx(), p, base.as_deref()) {
+                    ui.label("Picture place");
+                    ui.horizontal(|ui| {
+                        let mut manual = p.image_x.is_some() || p.image_y.is_some();
+                        if ui
+                            .checkbox(&mut manual, "set by hand")
+                            .on_hover_text("Top-left corner on the 720x576 screen. You can also drag the picture in the preview.")
+                            .changed()
+                        {
+                            (p.image_x, p.image_y) = if manual { (Some(ax as i32), Some(ay as i32)) } else { (None, None) };
+                            ch = true;
+                        }
+                        if let (Some(x), Some(y)) = (p.image_x.as_mut(), p.image_y.as_mut()) {
+                            ch |= ui.add(egui::DragValue::new(x).range(-700..=715).prefix("x ")).changed();
+                            ch |= ui.add(egui::DragValue::new(y).range(-570..=570).prefix("y ")).changed();
+                        } else {
+                            ui.label(RichText::new("(automatic)").weak());
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Picture size");
+                    ui.horizontal(|ui| {
+                        let mut manual = p.image_w.is_some() || p.image_h.is_some();
+                        if ui
+                            .checkbox(&mut manual, "set by hand")
+                            .on_hover_text("The picture is scaled to fit this box, keeping its shape.")
+                            .changed()
+                        {
+                            (p.image_w, p.image_h) = if manual { (Some(aw), Some(ah)) } else { (None, None) };
+                            ch = true;
+                        }
+                        if let (Some(w), Some(h)) = (p.image_w.as_mut(), p.image_h.as_mut()) {
+                            ch |= ui.add(egui::DragValue::new(w).range(8..=720).prefix("w ")).changed();
+                            ch |= ui.add(egui::DragValue::new(h).range(8..=576).prefix("h ")).changed();
+                        } else {
+                            ui.label(RichText::new(format!("(automatic, {aw}x{ah})")).weak());
+                        }
+                    });
+                    ui.end_row();
+                }
                 ui.label("Background");
                 ch |= colour_picker(ui, &mut p.background, true);
                 ui.end_row();
@@ -1062,15 +1102,101 @@ fn mheg_editor(ui: &mut egui::Ui, s: &mut Service, base: Option<PathBuf>) -> boo
                 }
             });
         });
-        mheg_preview(ui, p, &titles);
+        ch |= mheg_preview(ui, p, &titles, base.as_deref());
     });
     ui.data_mut(|d| d.insert_temp(sel_id, sel));
     ch
 }
 
-/// Rough 720x576 preview of a page (picture shown as a placeholder box).
-fn mheg_preview(ui: &mut egui::Ui, p: &dvbt_tx::mux::mheg::MhegPage, titles: &[String]) {
-    use dvbt_tx::mux::mheg::parse_colour;
+/// A page picture decoded for the preview (texture and its real size), cached per file.
+fn preview_picture(ctx: &egui::Context, path: &std::path::Path) -> Option<(egui::TextureHandle, u32, u32)> {
+    let id = egui::Id::NULL.with(("mheg_picture", path.to_path_buf()));
+    if let Some(v) = ctx.data(|d| d.get_temp::<Option<(egui::TextureHandle, u32, u32)>>(id)) {
+        return v;
+    }
+    // decode with ffmpeg to PPM (its header gives the size); no image crate needed
+    let v = (|| {
+        let o = dvbt_tx::mux::no_window(&mut std::process::Command::new(dvbt_tx::mux::ffmpeg_bin()))
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-frames:v", "1", "-vf", "scale='min(1440,iw)':'min(1152,ih)':force_original_aspect_ratio=decrease", "-f", "image2pipe", "-c:v", "ppm", "-pix_fmt", "rgb24", "-"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let d = o.stdout;
+        // P6\n<w> <h>\n255\n<rgb>
+        let mut fields = Vec::new();
+        let mut pos = 0;
+        while fields.len() < 4 && pos < d.len() {
+            while pos < d.len() && d[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            let st = pos;
+            while pos < d.len() && !d[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            fields.push(String::from_utf8_lossy(&d[st..pos]).to_string());
+        }
+        if fields.len() < 4 || fields[0] != "P6" {
+            return None;
+        }
+        let (w, h): (usize, usize) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
+        let px = d.get(pos + 1..pos + 1 + w * h * 3)?;
+        let img = egui::ColorImage::from_rgb([w, h], px);
+        let tex = ctx.load_texture(format!("mheg {}", path.display()), img, egui::TextureOptions::LINEAR);
+        // the real picture size, as the builder sees it (only larger ones were shrunk above)
+        let size = probe_picture_size(path).unwrap_or((w as u32, h as u32));
+        Some((tex, size.0, size.1))
+    })();
+    ctx.data_mut(|d| d.insert_temp(id, v.clone()));
+    v
+}
+
+/// Width and height of a PNG or JPEG, read from its header.
+fn probe_picture_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    let d = std::fs::read(path).ok()?;
+    if d.len() > 24 && &d[1..4] == b"PNG" {
+        return Some((u32::from_be_bytes(d[16..20].try_into().ok()?), u32::from_be_bytes(d[20..24].try_into().ok()?)));
+    }
+    if d.len() > 4 && d[0] == 0xff && d[1] == 0xd8 {
+        let mut i = 2;
+        while i + 9 < d.len() {
+            if d[i] != 0xff {
+                i += 1;
+                continue;
+            }
+            let m = d[i + 1];
+            let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+            if (0xc0..=0xcf).contains(&m) && m != 0xc4 && m != 0xc8 && m != 0xcc {
+                return Some((u16::from_be_bytes([d[i + 7], d[i + 8]]) as u32, u16::from_be_bytes([d[i + 5], d[i + 6]]) as u32));
+            }
+            i += 2 + len;
+        }
+    }
+    None
+}
+
+/// Where the page's picture goes (x, y, w, h) using the builder's own layout rules.
+fn picture_layout(ctx: &egui::Context, p: &dvbt_tx::mux::mheg::MhegPage, base: Option<&std::path::Path>) -> Option<(i64, i64, u32, u32, Option<egui::TextureHandle>)> {
+    use dvbt_tx::mux::mheg;
+    let img = p.image.as_deref().filter(|s| !s.trim().is_empty())?;
+    let path = match base {
+        Some(b) if std::path::Path::new(img).is_relative() => b.join(img),
+        _ => PathBuf::from(img),
+    };
+    let pic = preview_picture(ctx, &path);
+    let src = pic.as_ref().map(|t| (t.1, t.2)).unwrap_or((600, 400));
+    let (bx, enlarge) = mheg::picture_box(p);
+    let (w, h) = mheg::fit(src, bx, enlarge);
+    let (x, y) = mheg::picture_pos(p, w, h);
+    Some((x, y, w, h, pic.map(|t| t.0)))
+}
+
+/// 720x576 preview of a page. The picture can be dragged to place it.
+fn mheg_preview(ui: &mut egui::Ui, p: &mut dvbt_tx::mux::mheg::MhegPage, titles: &[String], base: Option<&std::path::Path>) -> bool {
+    use dvbt_tx::mux::mheg::{self, parse_colour};
+    let mut changed = false;
     let scale = 0.5;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(720.0 * scale, 576.0 * scale), egui::Sense::hover());
     let painter = ui.painter_at(rect);
@@ -1083,19 +1209,49 @@ fn mheg_preview(ui: &mut egui::Ui, p: &dvbt_tx::mux::mheg::MhegPage, titles: &[S
     if c(&p.background).is_none() {
         painter.text(rect.center(), egui::Align2::CENTER_CENTER, "(video)", egui::FontId::proportional(14.0), Color32::from_gray(120));
     }
-    let mut y = 46.0;
     if !p.title.trim().is_empty() {
-        painter.text(at(60.0, y), egui::Align2::LEFT_TOP, &p.title, egui::FontId::proportional(36.0 * scale), c(&p.title_colour).unwrap_or(Color32::YELLOW));
-        y += 56.0;
+        painter.text(at(60.0, 46.0), egui::Align2::LEFT_TOP, &p.title, egui::FontId::proportional(36.0 * scale), c(&p.title_colour).unwrap_or(Color32::YELLOW));
     }
-    if p.image.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-        let h = if p.text.trim().is_empty() { 380.0 } else { 220.0 };
-        let r = egui::Rect::from_min_size(at(110.0, y), egui::vec2(500.0 * scale, h * scale));
-        painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, Color32::from_gray(160)), egui::StrokeKind::Inside);
-        let name = std::path::Path::new(p.image.as_deref().unwrap()).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        painter.text(r.center(), egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(12.0), Color32::from_gray(200));
-        y += h + 12.0;
+    let mut pic = None;
+    if let Some((x, y, w, h, tex)) = picture_layout(ui.ctx(), p, base) {
+        let r = egui::Rect::from_min_size(at(x as f32, y as f32), egui::vec2(w as f32 * scale, h as f32 * scale));
+        match &tex {
+            Some(t) => {
+                painter.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, Color32::from_gray(160)), egui::StrokeKind::Inside);
+                painter.text(r.center(), egui::Align2::CENTER_CENTER, "(picture not found)", egui::FontId::proportional(12.0), Color32::from_gray(200));
+            }
+        }
+        let resp = ui.interact(r.intersect(rect), ui.make_persistent_id("mheg_picture_drag"), egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+        if resp.hovered() || resp.dragged() {
+            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(0x40, 0x90, 0xff)), egui::StrokeKind::Outside);
+        }
+        // absolute: start position + pointer movement since the drag began (a frame can
+        // run twice, so adding per-frame deltas would overshoot)
+        let sid = ui.make_persistent_id("mheg_picture_drag_start");
+        if resp.drag_started() {
+            if let Some(ptr) = resp.interact_pointer_pos() {
+                ui.data_mut(|m| m.insert_temp(sid, (ptr, x as i32, y as i32)));
+            }
+        }
+        if resp.dragged() {
+            let start: Option<(egui::Pos2, i32, i32)> = ui.data(|d| d.get_temp(sid));
+            if let (Some((p0, x0, y0)), Some(ptr)) = (start, resp.interact_pointer_pos()) {
+                let d = (ptr - p0) / scale;
+                let nx = (x0 + d.x.round() as i32).clamp(-(w as i32) + 8, 712);
+                let ny = (y0 + d.y.round() as i32).clamp(-(h as i32) + 8, 568);
+                if p.image_x != Some(nx) || p.image_y != Some(ny) {
+                    p.image_x = Some(nx);
+                    p.image_y = Some(ny);
+                    changed = true;
+                }
+            }
+        }
+        pic = Some((y, h));
     }
+    let y = mheg::text_top(p, pic) as f32;
     if !p.text.trim().is_empty() {
         let galley = painter.layout(p.text.clone(), egui::FontId::proportional(24.0 * scale), c(&p.text_colour).unwrap_or(Color32::WHITE), 600.0 * scale);
         painter.galley(at(60.0, y), galley, Color32::WHITE);
@@ -1108,4 +1264,5 @@ fn mheg_preview(ui: &mut egui::Ui, p: &dvbt_tx::mux::mheg::MhegPage, titles: &[S
             fx += 150.0;
         }
     }
+    changed
 }

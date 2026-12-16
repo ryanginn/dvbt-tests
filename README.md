@@ -48,7 +48,7 @@ See `examples/channels.toml`. Per service:
 | `resolution`, `fps`, `aspect` | `"1280x720"` etc., `25`/`50` (50 costs about twice the CPU), `"16:9"`/`"4:3"` |
 | `audio_codec`, `x264_preset`, `gop` | `mp2`/`aac`/`ac3`/`copy`, `ultrafast`…`medium` (also used for x265), keyframe interval in frames |
 | `teletext`, `teletext_name` | Folder of `.tti` pages (wxTED / edit.tf / VBIT format), and the name shown in green in the header row. Sent as DVB teletext (about 76 kbit/s). Files are re-read every few seconds while on air. |
-| `mheg` | Interactive pages (MHEG-5). Build them in the GUI (channel editor > Interactive pages) or see `examples/channels.toml`. TV channels get a "Press RED" prompt; radio channels can show full-screen picture slideshows. Uses about 250 kbit/s. |
+| `mheg` | Interactive pages (MHEG-5). Build them in the GUI (channel editor > Interactive pages) or see `examples/channels.toml`. TV channels get a "Press RED" prompt; radio channels can show full-screen picture slideshows. Pictures can be placed with `image_x`/`image_y` and sized with `image_w`/`image_h` (on the 720x576 screen), or dragged in the GUI preview. The channel keeps playing under the pages. Uses about 250 kbit/s. |
 | `provider`, `hidden` | Provider name for this channel (default: the network's), and whether to hide it from the TV's list |
 | `video_kbps` / `audio_kbps` | Fixed rates. Leave `video_kbps` out to share the spare capacity automatically. |
 | `lcn`, `service_id` | Channel number shown on the TV, and the DVB service id (default `0x100 + lcn`; PIDs follow it) |
